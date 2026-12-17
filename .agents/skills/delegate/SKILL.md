@@ -1,0 +1,42 @@
+---
+name: delegate
+description: >
+  Dispatch one bounded task to a worker agent (Orca supervised worker or native
+  subagent) with disjoint path ownership, a crisp task packet, structured
+  transcript readback, and mandatory cleanup.
+license: MIT
+metadata:
+  author: im-stack
+  version: "2.0.0"
+  tier: core
+---
+
+# Delegate — Bounded Workers, Disjoint Ownership, Evidence Back
+
+## Hard Constraints
+- **One writer per artifact**: never assign overlapping files, branches, or worktrees to two concurrent workers.
+- **Bounded fan-out**: default <= 3 concurrent workers; parallelism is bounded by your review capacity.
+- **Sequential single-seat rule**: if rotating subscription seats on one provider, run one active seat at a time; parallelize across distinct providers (e.g., active Claude seat + Codex + OpenCode) when needed.
+- **Always clean up**: release settled workers and remove completed worktrees.
+
+## Required Task Packet (6 fields)
+1. **Outcome**: exact deliverable and acceptance predicate.
+2. **Repo & Base**: target repo path, branch/base SHA, and push policy (`im-stack resolve`).
+3. **Owned paths**: explicit files/dirs this worker may modify (and forbidden boundaries).
+4. **Context**: minimal relevant file paths and constraints (no unrelated chat history).
+5. **Verification**: exact command(s) the worker must run and report verbatim.
+6. **Report shape**: head SHA, changed files, verification numbers, remaining risks.
+
+## Execution Backends
+### A. Orca Headless Orchestration (preferred for long builds/cross-agent workers)
+```bash
+orca account list
+orca orchestration worker-start \
+  --agent <claude|codex|opencode> \
+  --worktree new-child --repo <repo-selector> \
+  --task-title "<short title>" --spec "<task packet>"
+orca orchestration worker-read --source transcript ...
+orca orchestration worker-release ...
+```
+### B. Native Subagent (preferred for fast read-only research or small bounded edits)
+Pass the same 6-field packet without unrelated conversation history, then verify the returned diff and run the integrated gate yourself before reporting done.

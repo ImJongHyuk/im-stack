@@ -1,0 +1,602 @@
+#!/usr/bin/env python3
+"""im-stack: portable agent-agnostic skill sync, repo adapter resolver, validator, and telemetry auditor."""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import glob
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+DEFAULT_CONFIG = Path.home() / ".config" / "im-stack" / "layers.toml"
+DEFAULT_STATE = Path.home() / ".local" / "state" / "im-stack" / "managed-links.json"
+DEFAULT_TARGETS = [
+    Path.home() / ".claude" / "skills",
+    Path.home() / ".agents" / "skills",
+]
+
+# Split literals so this script never triggers public-guard on itself.
+PUBLIC_GUARD_TERMS = [
+    "dnot" + "itia",
+    "dn-" + "inc",
+    "sea" + "horse",
+    "vs" + "ync",
+    "kr" + "iss",
+    "akb-" + "workbench",
+    "192." + "168.",
+]
+
+ENV_NOISE_PATTERNS = re.compile(
+    r"(rate.?limit|weekly.?limit|usage.?limit|401\b|bad credentials|etimedout|"
+    r"connection refused|temporary failure in name resolution|no space left on device|network error)",
+    re.I,
+)
+
+
+def parse_simple_toml(text: str) -> dict[str, Any]:
+    """Minimal zero-dependency TOML parser supporting tables, array-of-tables, strings, lists, ints, bools."""
+    root: dict[str, Any] = {}
+    cur: dict[str, Any] = root
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        raw = lines[i].strip()
+        i += 1
+        if not raw or raw.startswith("#"):
+            continue
+        in_q = False
+        qch = ""
+        cleaned = []
+        for idx, ch in enumerate(raw):
+            if ch in ('"', "'") and (idx == 0 or raw[idx - 1] != "\\"):
+                if not in_q:
+                    in_q, qch = True, ch
+                elif ch == qch:
+                    in_q = False
+            elif ch == "#" and not in_q:
+                break
+            cleaned.append(ch)
+        line = "".join(cleaned).strip()
+        if not line:
+            continue
+
+        if line.startswith("[[") and line.endswith("]]"):
+            key = line[2:-2].strip()
+            lst = root.setdefault(key, [])
+            if not isinstance(lst, list):
+                raise ValueError(f"TOML key {key} is not a list")
+            tbl: dict[str, Any] = {}
+            lst.append(tbl)
+            cur = tbl
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            key = line[1:-1].strip()
+            cur = root
+            for part in key.split("."):
+                cur = cur.setdefault(part.strip(), {})
+            continue
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        while v.startswith("[") and not v.endswith("]") and i < len(lines):
+            nxt = lines[i].split("#", 1)[0].strip()
+            v += " " + nxt
+            i += 1
+        cur[k] = _parse_toml_val(v)
+    return root
+
+
+def _parse_toml_val(v: str) -> Any:
+    if v in ("true", "false"):
+        return v == "true"
+    if re.fullmatch(r"-?\d+", v):
+        return int(v)
+    if (v.startswith('"') and v.endswith('"')) or (v.startswith("'") and v.endswith("'")):
+        return v[1:-1]
+    if v.startswith("[") and v.endswith("]"):
+        inner = v[1:-1].strip()
+        if not inner:
+            return []
+        items = []
+        buf = []
+        in_q = False
+        qch = ""
+        for ch in inner:
+            if ch in ('"', "'"):
+                if not in_q:
+                    in_q, qch = True, ch
+                elif ch == qch:
+                    in_q = False
+                buf.append(ch)
+            elif ch == "," and not in_q:
+                tok = "".join(buf).strip()
+                if tok:
+                    items.append(_parse_toml_val(tok))
+                buf = []
+            else:
+                buf.append(ch)
+        tok = "".join(buf).strip()
+        if tok:
+            items.append(_parse_toml_val(tok))
+        return items
+    return v
+
+
+def parse_skill_frontmatter(skill_md: Path) -> tuple[dict[str, str], int]:
+    text = skill_md.read_text(encoding="utf-8", errors="replace")
+    lines = text.splitlines()
+    meta: dict[str, str] = {}
+    if not lines or lines[0].strip() != "---":
+        return meta, len(lines)
+    end = -1
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end = idx
+            break
+    if end == -1:
+        return meta, len(lines)
+    fm = lines[1:end]
+    cur_key = None
+    in_meta = False
+    for raw in fm:
+        if not raw.strip() or raw.strip().startswith("#"):
+            continue
+        if not raw.startswith(" ") and ":" in raw:
+            k, v = raw.split(":", 1)
+            k = k.strip()
+            v = v.strip()
+            in_meta = (k == "metadata")
+            cur_key = k
+            if v not in ("", ">", "|"):
+                meta[k] = v.strip('"').strip("'")
+            elif not in_meta:
+                meta[k] = ""
+        elif in_meta and raw.startswith("  ") and ":" in raw:
+            k, v = raw.strip().split(":", 1)
+            meta[f"metadata.{k.strip()}"] = v.strip().strip('"').strip("'")
+        elif cur_key and raw.startswith("  ") and not in_meta:
+            meta[cur_key] = (meta.get(cur_key, "") + " " + raw.strip()).strip()
+    return meta, len(lines)
+
+
+def validate_skill_dir(skill_dir: Path) -> list[str]:
+    errs: list[str] = []
+    skill_md = skill_dir / "SKILL.md"
+    if not skill_md.is_file():
+        return [f"{skill_dir}: missing SKILL.md"]
+    meta, nlines = parse_skill_frontmatter(skill_md)
+    name = meta.get("name", "")
+    desc = meta.get("description", "")
+    if not name:
+        errs.append(f"{skill_md}: missing frontmatter 'name'")
+    elif name != skill_dir.name:
+        errs.append(f"{skill_md}: frontmatter name '{name}' != directory '{skill_dir.name}'")
+    if not desc:
+        errs.append(f"{skill_md}: missing frontmatter 'description'")
+    if nlines > 500:
+        errs.append(f"{skill_md}: {nlines} lines exceeds 500-line progressive disclosure budget")
+    text = skill_md.read_text(encoding="utf-8", errors="replace")
+    for m in re.finditer(r"\]\(([^)#\s]+)\)", text):
+        target = m.group(1)
+        if target.startswith(("http://", "https://", "mailto:", "/")):
+            continue
+        if not (skill_dir / target).exists():
+            errs.append(f"{skill_md}: broken relative link '{target}'")
+    return errs
+
+
+def load_layers(config_path: Path) -> tuple[list[dict[str, Any]], list[Path]]:
+    if not config_path.is_file():
+        kernel_root = Path(__file__).resolve().parent.parent
+        return [{"name": "im-stack", "path": str(kernel_root)}], DEFAULT_TARGETS
+    cfg = parse_simple_toml(config_path.read_text(encoding="utf-8"))
+    layers = cfg.get("layer", [])
+    targets_raw = cfg.get("sync", {}).get("targets")
+    targets = [Path(os.path.expanduser(t)) for t in targets_raw] if targets_raw else DEFAULT_TARGETS
+    return layers, targets
+
+
+def discover_skills(layers: list[dict[str, Any]]) -> dict[str, tuple[str, Path, dict[str, str]]]:
+    resolved: dict[str, tuple[str, Path, dict[str, str]]] = {}
+    for layer in layers:
+        lpath = Path(os.path.expanduser(layer["path"]))
+        skills_dir = lpath / ".agents" / "skills"
+        if not skills_dir.is_dir():
+            continue
+        only = set(layer.get("skills", []))
+        exclude = set(layer.get("exclude_skills", []))
+        for child in sorted(skills_dir.iterdir()):
+            if not child.is_dir() or not (child / "SKILL.md").is_file():
+                continue
+            name = child.name
+            if only and name not in only:
+                continue
+            if name in exclude:
+                continue
+            meta, _ = parse_skill_frontmatter(child / "SKILL.md")
+            resolved[name] = (layer.get("name", lpath.name), child.resolve(), meta)
+    return resolved
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    config_path = Path(os.path.expanduser(args.config))
+    state_path = Path(os.path.expanduser(args.state))
+    layers, targets = load_layers(config_path)
+    skills = discover_skills(layers)
+
+    errors: list[str] = []
+    for _, (_, spath, _) in skills.items():
+        errors.extend(validate_skill_dir(spath))
+    if errors:
+        for e in errors:
+            print(f"ERROR: {e}", file=sys.stderr)
+        return 1
+
+    prev_managed: dict[str, list[str]] = {}
+    if state_path.is_file():
+        try:
+            prev_managed = json.loads(state_path.read_text(encoding="utf-8"))
+        except Exception:
+            prev_managed = {}
+
+    new_managed: dict[str, list[str]] = {}
+    for target in targets:
+        tkey = str(target)
+        prev_names = set(prev_managed.get(tkey, []))
+        desired = set(skills.keys())
+        stale = prev_names - desired
+
+        if not args.dry_run:
+            target.mkdir(parents=True, exist_ok=True)
+        for sname in sorted(stale):
+            link = target / sname
+            if link.is_symlink():
+                if args.dry_run:
+                    print(f"[dry-run] rm stale {link}")
+                else:
+                    link.unlink()
+
+        managed_here: list[str] = []
+        for sname, (lname, spath, _) in sorted(skills.items()):
+            link = target / sname
+            if link.exists() and not link.is_symlink():
+                print(f"WARN: skipping unmanaged directory {link}", file=sys.stderr)
+                continue
+            if link.is_symlink():
+                if link.resolve() == spath:
+                    managed_here.append(sname)
+                    continue
+                if not args.dry_run:
+                    link.unlink()
+            if args.dry_run:
+                print(f"[dry-run] ln -s {spath} {link}  ({lname})")
+            else:
+                link.symlink_to(spath)
+            managed_here.append(sname)
+        new_managed[tkey] = managed_here
+
+    if not args.dry_run and not args.no_bin:
+        bin_dir = Path(os.path.expanduser(args.bin_dir))
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        kernel_root = Path(__file__).resolve().parent.parent
+        for src in [kernel_root / "bin" / "im-stack", kernel_root / "gates" / "decision-log.sh", kernel_root / "gates" / "review-receipt.py"]:
+            if src.is_file():
+                dst = bin_dir / src.name
+                if dst.is_symlink() or not dst.exists():
+                    if dst.is_symlink():
+                        dst.unlink()
+                    dst.symlink_to(src.resolve())
+
+    if not args.dry_run:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(json.dumps(new_managed, indent=2) + "\n", encoding="utf-8")
+
+    print(f"Synced {len(skills)} skills across {len(targets)} target(s):")
+    for sname, (lname, _, meta) in sorted(skills.items()):
+        tier = meta.get("metadata.tier", "standard")
+        print(f"  - {sname:28s} [{lname}] (tier={tier})")
+    return 0
+
+
+def git_info(cwd: Path) -> tuple[str, str]:
+    try:
+        top = subprocess.check_output(
+            ["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
+            stderr=subprocess.DEVNULL, text=True
+        ).strip()
+    except Exception:
+        top = str(cwd.resolve())
+    try:
+        remote = subprocess.check_output(
+            ["git", "-C", top, "remote", "get-url", "origin"],
+            stderr=subprocess.DEVNULL, text=True
+        ).strip()
+    except Exception:
+        remote = ""
+    return top, remote
+
+
+def cmd_resolve(args: argparse.Namespace) -> int:
+    cwd = Path(os.path.expanduser(args.cwd)).resolve()
+    config_path = Path(os.path.expanduser(args.config))
+    layers, _ = load_layers(config_path)
+    repo_root, remote = git_info(cwd)
+
+    matched: dict[str, Any] | None = None
+    matched_layer = ""
+    for layer in layers:
+        lpath = Path(os.path.expanduser(layer["path"]))
+        adir = lpath / "adapters"
+        if not adir.is_dir():
+            continue
+        for afile in sorted(adir.glob("*.toml")):
+            ad = parse_simple_toml(afile.read_text(encoding="utf-8"))
+            match = ad.get("match", {})
+            rem_pat = match.get("remote_regex", "")
+            path_pat = match.get("path_regex", "")
+            ok = False
+            if rem_pat and remote and re.search(rem_pat, remote):
+                ok = True
+            if path_pat and re.search(path_pat, repo_root):
+                ok = True
+            if ok:
+                matched = ad
+                matched_layer = layer.get("name", lpath.name)
+
+    result = {
+        "cwd": str(cwd),
+        "repo_root": repo_root,
+        "remote": remote or None,
+        "layer": matched_layer or None,
+        "adapter": matched.get("adapter", {}) if matched else None,
+    }
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        if not matched:
+            print(f"No adapter matched for {repo_root} (remote={remote or 'none'})")
+            return 0
+        a = matched.get("adapter", {})
+        print(f"adapter     : {a.get('name', '?')} (layer: {matched_layer})")
+        print(f"repo_root   : {repo_root}")
+        print(f"branch      : {a.get('default_branch', 'main')}")
+        print(f"push_policy : {a.get('push_policy', 'pr-only')}")
+        print(f"worktree    : {a.get('worktree_root', '~/dev/_wt')}")
+        print(f"verify      : {', '.join(a.get('verify', [])) or '(repo default)'}")
+        if a.get("domain_skills"):
+            print(f"skills      : {', '.join(a.get('domain_skills', []))}")
+        if a.get("notes"):
+            print(f"notes       : {a.get('notes')}")
+    return 0
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    root = Path(os.path.expanduser(args.root)).resolve()
+    errors: list[str] = []
+    skills_dir = root / ".agents" / "skills"
+    if skills_dir.is_dir():
+        for child in sorted(skills_dir.iterdir()):
+            if child.is_dir():
+                errors.extend(validate_skill_dir(child))
+
+    adir = root / "adapters"
+    if adir.is_dir():
+        for af in sorted(adir.glob("*.toml")):
+            try:
+                ad = parse_simple_toml(af.read_text(encoding="utf-8"))
+                if "adapter" not in ad or "match" not in ad:
+                    errors.append(f"{af}: adapter must define [adapter] and [match] sections")
+            except Exception as exc:
+                errors.append(f"{af}: TOML parse error: {exc}")
+
+    if args.public_guard:
+        pat = re.compile("|".join(re.escape(t) for t in PUBLIC_GUARD_TERMS), re.I)
+        for p in root.rglob("*"):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(root)
+            if any(part in (".git", "__pycache__") for part in rel.parts):
+                continue
+            if rel.parts and rel.parts[0] == "tests":
+                continue
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+            m = pat.search(txt)
+            if m:
+                errors.append(f"{rel}: public-guard matched forbidden term '{m.group(0)}'")
+
+    if errors:
+        for e in errors:
+            print(f"FAIL: {e}", file=sys.stderr)
+        return 1
+    print(f"OK: {root} passed all checks" + (" (with public-guard)" if args.public_guard else ""))
+    return 0
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    config_path = Path(os.path.expanduser(args.config))
+    layers, _ = load_layers(config_path)
+    skills = discover_skills(layers)
+
+    cutoff = time.time() - args.days * 86400
+    events: list[dict[str, Any]] = []
+
+    claude_dir = Path(os.path.expanduser(args.claude_dir))
+    if claude_dir.is_dir():
+        for p in glob.glob(str(claude_dir / "*" / "*.jsonl")):
+            try:
+                st = os.stat(p)
+                if st.st_mtime < cutoff or st.st_size > 60_000_000:
+                    continue
+                with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        if '"Skill"' in line:
+                            for m in re.finditer(r'"skill"\s*:\s*"([^"]+)"', line):
+                                noise = bool(ENV_NOISE_PATTERNS.search(line))
+                                events.append({
+                                    "ts": int(st.st_mtime),
+                                    "tool": "claude",
+                                    "skill": m.group(1),
+                                    "outcome": "env_noise" if noise else "invoked",
+                                    "env_noise": noise,
+                                })
+                        elif '"is_error":true' in line and ENV_NOISE_PATTERNS.search(line):
+                            events.append({
+                                "ts": int(st.st_mtime),
+                                "tool": "claude",
+                                "skill": None,
+                                "outcome": "env_noise",
+                                "env_noise": True,
+                            })
+            except OSError:
+                continue
+
+    oc_db = Path(os.path.expanduser(args.opencode_db))
+    if oc_db.is_file():
+        try:
+            conn = sqlite3.connect(f"file:{oc_db}?mode=ro", uri=True)
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT data FROM part WHERE data LIKE '%\"tool\":\"skill\"%' OR data LIKE '%\"name\":\"skill\"%' LIMIT 2000"
+            )
+            for (data,) in cur.fetchall():
+                noise = bool(ENV_NOISE_PATTERNS.search(data or ""))
+                for m in re.finditer(r'"name"\s*:\s*"([a-zA-Z0-9_:-]+)"', data or ""):
+                    sname = m.group(1)
+                    if sname != "skill":
+                        events.append({
+                            "ts": int(time.time()),
+                            "tool": "opencode",
+                            "skill": sname,
+                            "outcome": "env_noise" if noise else "invoked",
+                            "env_noise": noise,
+                        })
+            conn.close()
+        except Exception:
+            pass
+
+    invocations = Counter()
+    noise_count = 0
+    for ev in events:
+        if ev["env_noise"]:
+            noise_count += 1
+            continue
+        if ev["skill"]:
+            invocations[ev["skill"]] += 1
+
+    prune_candidates: list[str] = []
+    exempt_rare: list[str] = []
+    for sname, (lname, _, meta) in sorted(skills.items()):
+        tier = meta.get("metadata.tier", "standard")
+        cnt = invocations.get(sname, 0)
+        if cnt == 0:
+            if tier in ("critical-rare", "core"):
+                exempt_rare.append(f"{sname} ({tier})")
+            else:
+                prune_candidates.append(f"{sname} [{lname}]")
+
+    proposals: list[str] = []
+    if prune_candidates:
+        proposals.append(
+            f"[Prune review] {len(prune_candidates)} non-exempt skill(s) had 0 invocations in {args.days}d: "
+            + ", ".join(prune_candidates[:5])
+            + ("..." if len(prune_candidates) > 5 else "")
+            + " — verify with regression eval before archiving."
+        )
+    if invocations:
+        top_skill, top_n = invocations.most_common(1)[0]
+        if top_n >= 10:
+            proposals.append(
+                f"[Leverage check] '{top_skill}' ran {top_n}x in {args.days}d — check if recurring manual steps can be promoted into a deterministic script/linter."
+            )
+    proposals = proposals[:2]
+
+    out_dir = Path(os.path.expanduser(args.out))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+    jsonl_path = out_dir / f"telemetry-{stamp}.jsonl"
+    md_path = out_dir / f"weekly-digest-{stamp}.md"
+
+    with jsonl_path.open("w", encoding="utf-8") as f:
+        for ev in events:
+            f.write(json.dumps(ev, ensure_ascii=False) + "\n")
+
+    lines = [
+        f"# im-stack Weekly Audit ({stamp}, window={args.days}d)",
+        "",
+        f"- Clean skill events: **{sum(invocations.values())}** (filtered env noise: **{noise_count}**)",
+        f"- Active skills installed: **{len(skills)}** (critical-rare/core exempt from pruning: **{len(exempt_rare)}**)",
+        "",
+        "## Top Invoked Skills",
+    ]
+    if invocations:
+        for s, n in invocations.most_common(10):
+            lines.append(f"- `{s}`: {n}")
+    else:
+        lines.append("- (no invocations recorded yet in this window)")
+    lines += [
+        "",
+        "## Actionable Proposals (capped at max 2; never auto-merged)",
+    ]
+    if proposals:
+        for idx, prop in enumerate(proposals, 1):
+            lines.append(f"{idx}. {prop}")
+    else:
+        lines.append("- None (no threshold crossed this week).")
+    lines += [
+        "",
+        "> Guardrail: Any skill/gate edit must pass `im-stack check` and fixed regression eval before merge.",
+    ]
+    md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"Wrote {jsonl_path} ({len(events)} anonymized events)")
+    print(f"Wrote {md_path}")
+    print("\n".join(lines))
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="im-stack", description="Portable agent harness kernel CLI")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_sync = sub.add_parser("sync", help="Validate and symlink layered skills into agent directories")
+    p_sync.add_argument("--config", default=str(DEFAULT_CONFIG))
+    p_sync.add_argument("--state", default=str(DEFAULT_STATE))
+    p_sync.add_argument("--bin-dir", default=str(Path.home() / ".local" / "bin"))
+    p_sync.add_argument("--no-bin", action="store_true")
+    p_sync.add_argument("--dry-run", action="store_true")
+    p_sync.set_defaults(func=cmd_sync)
+
+    p_res = sub.add_parser("resolve", help="Resolve active repo adapter")
+    p_res.add_argument("--cwd", default=".")
+    p_res.add_argument("--config", default=str(DEFAULT_CONFIG))
+    p_res.add_argument("--json", action="store_true")
+    p_res.set_defaults(func=cmd_resolve)
+
+    p_chk = sub.add_parser("check", help="Validate skills, adapters, and optional public-safety boundary")
+    p_chk.add_argument("--root", default=".")
+    p_chk.add_argument("--public-guard", action="store_true")
+    p_chk.set_defaults(func=cmd_check)
+
+    p_aud = sub.add_parser("audit", help="Run anonymized passive telemetry audit")
+    p_aud.add_argument("--days", type=int, default=60)
+    p_aud.add_argument("--config", default=str(DEFAULT_CONFIG))
+    p_aud.add_argument("--claude-dir", default=str(Path.home() / ".claude" / "projects"))
+    p_aud.add_argument("--opencode-db", default=str(Path.home() / ".local" / "share" / "opencode" / "opencode.db"))
+    p_aud.add_argument("--out", default=str(Path.home() / "dev" / "_scratch" / "im-stack-audit"))
+    p_aud.set_defaults(func=cmd_audit)
+
+    args = ap.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
