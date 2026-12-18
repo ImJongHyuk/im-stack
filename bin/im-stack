@@ -169,6 +169,20 @@ def parse_skill_frontmatter(skill_md: Path) -> tuple[dict[str, str], int]:
     return meta, len(lines)
 
 
+# metadata.tier is optional; only `audit` reads it (core/critical-rare are exempt
+# from prune proposals). A missing tier means DEFAULT_TIER; a typo must not
+# silently drop an exemption, so present-but-unknown values are flagged.
+TIER_VALUES = ("core", "domain", "critical-rare")
+DEFAULT_TIER = "domain"
+
+
+def tier_error(skill_md: Path, meta: dict[str, str]) -> str | None:
+    tier = meta.get("metadata.tier")
+    if tier is None or tier in TIER_VALUES:
+        return None
+    return f"{skill_md}: metadata.tier '{tier}' not in {'|'.join(TIER_VALUES)}"
+
+
 def validate_skill_dir(skill_dir: Path) -> list[str]:
     errs: list[str] = []
     skill_md = skill_dir / "SKILL.md"
@@ -235,8 +249,11 @@ def cmd_sync(args: argparse.Namespace) -> int:
     skills = discover_skills(layers)
 
     errors: list[str] = []
-    for _, (_, spath, _) in skills.items():
+    for _, (_, spath, smeta) in skills.items():
         errors.extend(validate_skill_dir(spath))
+        terr = tier_error(spath / "SKILL.md", smeta)
+        if terr:
+            print(f"WARN: {terr} (treated as {DEFAULT_TIER})", file=sys.stderr)
     if errors:
         for e in errors:
             print(f"ERROR: {e}", file=sys.stderr)
@@ -303,7 +320,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
 
     print(f"Synced {len(skills)} skills across {len(targets)} target(s):")
     for sname, (lname, _, meta) in sorted(skills.items()):
-        tier = meta.get("metadata.tier", "standard")
+        tier = meta.get("metadata.tier", DEFAULT_TIER)
         print(f"  - {sname:28s} [{lname}] (tier={tier})")
     return 0
 
@@ -388,6 +405,11 @@ def cmd_check(args: argparse.Namespace) -> int:
         for child in sorted(skills_dir.iterdir()):
             if child.is_dir():
                 errors.extend(validate_skill_dir(child))
+                if (child / "SKILL.md").is_file():
+                    meta, _ = parse_skill_frontmatter(child / "SKILL.md")
+                    terr = tier_error(child / "SKILL.md", meta)
+                    if terr:
+                        errors.append(terr)
 
     adir = root / "adapters"
     if adir.is_dir():
@@ -496,7 +518,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
     prune_candidates: list[str] = []
     exempt_rare: list[str] = []
     for sname, (lname, _, meta) in sorted(skills.items()):
-        tier = meta.get("metadata.tier", "standard")
+        tier = meta.get("metadata.tier", DEFAULT_TIER)
         cnt = invocations.get(sname, 0)
         if cnt == 0:
             if tier in ("critical-rare", "core"):
