@@ -147,6 +147,27 @@ class ImStackTests(unittest.TestCase):
             self.assertIn("adapter     : a", r.stdout)
             self.assertNotIn("~/dev", r.stdout)
 
+    def test_readme_config_examples_work(self):
+        import re
+        blocks = re.findall(r"```toml\n(.*?)```", (ROOT / "README.md").read_text(encoding="utf-8"), re.S)
+        layers_toml = next(b for b in blocks if "[[layer]]" in b)
+        adapter_toml = next(b for b in blocks if "[adapter]" in b)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            repo = p / "my-service"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            layer = p / "team"
+            (layer / "adapters").mkdir(parents=True)
+            (layer / "adapters" / "my-service.toml").write_text(adapter_toml, encoding="utf-8")
+            # The documented layers file, pointed at this temp layer.
+            cfg = p / "layers.toml"
+            cfg.write_text(layers_toml.replace("~/src/team-skills", str(layer)), encoding="utf-8")
+            r = run_cli("resolve", "--cwd", str(repo), "--config", str(cfg))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("adapter     : my-service (layer: team)", r.stdout)
+            self.assertIn("verify      : make lint, make test", r.stdout)
+
     def test_sync_prunes_stale_and_preserves_unmanaged(self):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
