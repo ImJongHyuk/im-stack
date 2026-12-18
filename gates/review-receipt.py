@@ -1,3 +1,8 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.13"
+# dependencies = []
+# ///
 """A review verdict bound to the patch it reviewed. Run it through scripts/review-receipt.sh.
 
     write --repo <checkout> --base <ref> --head <ref> --verdict <PASS|PASS+NOTES|FAIL>
