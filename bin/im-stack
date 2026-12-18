@@ -345,6 +345,8 @@ SECTION_RE = re.compile(r"(`[^`\n]+`|\b[\w-]*[./][\w./-]*|\broot)\s+§\s+([^.;,(
 NAMED_RE = re.compile(r"`/?([\w-]+)`\s+(playbook|skill)\b")
 SLASH_RE = re.compile(r"`/([\w-]+)(?:\s+([\w-]+))?`")
 HEADING_RE = re.compile(r"^#+\s+(?:\d+\.\s+)?(.+?)\s*$", re.M)
+ADAPTED_RE = re.compile(r"\badapted from\b", re.I)
+NOTICES = "THIRD_PARTY_NOTICES.md"
 
 
 def _ref_sources(root: Path) -> list[Path]:
@@ -373,6 +375,7 @@ def check_references(root: Path, layer_skills: set[str]) -> list[str]:
     skills = layer_skills | {p.name for p in skills_dir.iterdir() if (p / "SKILL.md").is_file()} if skills_dir.is_dir() else set(layer_skills)
     playbooks = {pb.stem for pb in skills_dir.glob("*/playbooks/*.md")} if skills_dir.is_dir() else set()
     tools = {p.name for d in ("bin", "gates") if (root / d).is_dir() for p in (root / d).iterdir()}
+    notices = (root / NOTICES).read_text(encoding="utf-8") if (root / NOTICES).is_file() else ""
     for src in _ref_sources(root):
         text = src.read_text(encoding="utf-8", errors="ignore")
         rel = src.relative_to(root)
@@ -407,6 +410,8 @@ def check_references(root: Path, layer_skills: set[str]) -> list[str]:
             is_family = (skills_dir / name / "playbooks").is_dir()
             if (kind == "playbook" and name not in playbooks and not is_family) or (kind == "skill" and name not in skills):
                 err(m.start(), f"names the `{name}` {kind}, which does not exist")
+        if ADAPTED_RE.search(text) and str(rel) not in notices:
+            err(ADAPTED_RE.search(text).start(), f"credits another project but is not listed in {NOTICES}")
         for m in SLASH_RE.finditer(text):
             name, sub = m.groups()
             if name not in skills:

@@ -65,3 +65,6 @@ im-stack check [--public-guard] [--self-contained]
                                # --self-contained: every file/script/playbook/skill/§ the docs name exists here
 im-stack audit [--days 60]     # generate anonymized telemetry digest (max 2 proposals)
 ```
+
+## License
+MIT (`LICENSE`). Credits and licenses for the parts that come from other projects: `THIRD_PARTY_NOTICES.md`.

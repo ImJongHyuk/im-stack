@@ -118,6 +118,19 @@ class ImStackTests(unittest.TestCase):
             r = run_cli("check", "--root", td, "--self-contained", home=td)
             self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_check_requires_notice_for_adapted_files_by_mutation(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            skill = root / ".agents" / "skills" / "demo"
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_text(
+                "---\nname: demo\ndescription: demo\n---\n<!-- Adapted from x (MIT) -->\n", encoding="utf-8")
+            r = run_cli("check", "--root", td, "--self-contained", home=td)
+            self.assertIn("not listed in THIRD_PARTY_NOTICES.md", r.stderr)
+            (root / "THIRD_PARTY_NOTICES.md").write_text(
+                "- `.agents/skills/demo/SKILL.md`\n", encoding="utf-8")
+            self.assertEqual(run_cli("check", "--root", td, "--self-contained", home=td).returncode, 0)
+
     def test_check_flags_gate_without_shebang_by_mutation(self):
         with tempfile.TemporaryDirectory() as td:
             tool = Path(td) / "gates" / "tool.py"
