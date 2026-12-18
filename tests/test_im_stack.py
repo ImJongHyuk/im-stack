@@ -73,6 +73,21 @@ class ImStackTests(unittest.TestCase):
             self.assertIn("tier=bogus", r.stdout)
             self.assertTrue((target / "s1").is_symlink())
 
+    def test_resolve_names_invalid_adapter_toml(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            layer = p / "layer"
+            (layer / "adapters").mkdir(parents=True)
+            bad = layer / "adapters" / "broken.toml"
+            bad.write_text('[adapter]\nname = "x"\nverify = ["unterminated\n', encoding="utf-8")
+            cfg = p / "layers.toml"
+            cfg.write_text(f'[[layer]]\nname = "l"\npath = "{layer}"\n', encoding="utf-8")
+            r = run_cli("resolve", "--cwd", td, "--config", str(cfg))
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("invalid TOML", r.stderr)
+            self.assertIn("broken.toml", r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+
     def test_sync_prunes_stale_and_preserves_unmanaged(self):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
