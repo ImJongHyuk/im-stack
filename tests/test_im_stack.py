@@ -131,6 +131,22 @@ class ImStackTests(unittest.TestCase):
             tool.chmod(0o755)
             self.assertEqual(run_cli("check", "--root", td, "--self-contained", home=td).returncode, 0)
 
+    def test_resolve_assumes_no_personal_layout(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            repo = p / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (p / "layer" / "adapters").mkdir(parents=True)
+            (p / "layer" / "adapters" / "a.toml").write_text(
+                '[adapter]\nname = "a"\n\n[match]\npath_regex = "/repo$"\n', encoding="utf-8")
+            cfg = p / "layers.toml"
+            cfg.write_text(f'[[layer]]\nname = "l"\npath = "{p / "layer"}"\n', encoding="utf-8")
+            r = run_cli("resolve", "--cwd", str(repo), "--config", str(cfg))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("adapter     : a", r.stdout)
+            self.assertNotIn("~/dev", r.stdout)
+
     def test_sync_prunes_stale_and_preserves_unmanaged(self):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)

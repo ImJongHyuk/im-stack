@@ -115,7 +115,12 @@ class FreshCloneTests(unittest.TestCase):
         self.ok("decision-log.sh", log, "phase", "decision", "why", "evidence", "result")
         self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()), 2)
 
-        self.ok("im-stack", "audit", "--days", "1", "--out", self.td / "audit")
+        # Defaults must not assume anyone's directory layout: after every
+        # command ran with its defaults, HOME holds only the standard places.
+        self.ok("im-stack", "audit", "--days", "1")
+        r = self.ok("im-stack", "resolve", "--cwd", repo, "--json")
+        self.assertNotIn("/dev/", r.stdout)
+        self.assertEqual(sorted(p.name for p in self.home.iterdir()), [".agents", ".claude", ".local"])
 
 
 if __name__ == "__main__":

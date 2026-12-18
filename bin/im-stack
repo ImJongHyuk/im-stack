@@ -30,8 +30,11 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-DEFAULT_CONFIG = Path.home() / ".config" / "im-stack" / "layers.toml"
-DEFAULT_STATE = Path.home() / ".local" / "state" / "im-stack" / "managed-links.json"
+# Standard per-user locations (XDG), so no default assumes anyone's directory layout.
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "im-stack"
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "im-stack"
+DEFAULT_CONFIG = CONFIG_DIR / "layers.toml"
+DEFAULT_STATE = STATE_DIR / "managed-links.json"
 DEFAULT_TARGETS = [
     Path.home() / ".claude" / "skills",
     Path.home() / ".agents" / "skills",
@@ -319,7 +322,7 @@ def cmd_resolve(args: argparse.Namespace) -> int:
         print(f"repo_root   : {repo_root}")
         print(f"branch      : {a.get('default_branch', 'main')}")
         print(f"push_policy : {a.get('push_policy', 'pr-only')}")
-        print(f"worktree    : {a.get('worktree_root', '~/dev/_wt')}")
+        print(f"worktree    : {a.get('worktree_root', '(not set)')}")
         print(f"verify      : {', '.join(a.get('verify', [])) or '(repo default)'}")
         if a.get("domain_skills"):
             print(f"skills      : {', '.join(a.get('domain_skills', []))}")
@@ -652,7 +655,7 @@ def main() -> int:
     p_aud.add_argument("--config", default=str(DEFAULT_CONFIG))
     p_aud.add_argument("--claude-dir", default=str(Path.home() / ".claude" / "projects"))
     p_aud.add_argument("--opencode-db", default=str(Path.home() / ".local" / "share" / "opencode" / "opencode.db"))
-    p_aud.add_argument("--out", default=str(Path.home() / "dev" / "_scratch" / "im-stack-audit"))
+    p_aud.add_argument("--out", default=str(STATE_DIR / "audit"))
     p_aud.set_defaults(func=cmd_audit)
 
     args = ap.parse_args()
