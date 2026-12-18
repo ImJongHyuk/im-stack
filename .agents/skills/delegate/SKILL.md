@@ -7,7 +7,7 @@ description: >
 license: MIT
 metadata:
   author: im-stack
-  version: "2.1.0"
+  version: "2.2.0"
   tier: core
 ---
 
@@ -17,7 +17,7 @@ metadata:
 - **One writer per artifact**: never assign overlapping files, branches, or worktrees to two concurrent workers.
 - **Bounded fan-out**: default <= 3 concurrent workers; parallelism is bounded by your review capacity.
 - **Sequential single-seat rule**: if rotating subscription seats on one provider, run one active seat at a time; parallelize across distinct providers (e.g., active Claude seat + Codex + OpenCode) when needed.
-- **Always clean up**: release settled workers and remove completed worktrees.
+- **Always clean up**: release settled workers and remove completed worktrees. Mark each worktree or scratch directory you create with `im-stack own <dir> --purpose "<task>"` so it is not mistaken for leftovers; `im-stack tidy` reports what was left behind.
 
 ## Required Brief Preamble (first section of every worker brief)
 Briefs are written by hand: paste this block verbatim as the first section, before the task packet.

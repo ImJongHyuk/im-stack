@@ -38,6 +38,13 @@ path = "~/src/im-stack"
 name = "team"
 path = "~/src/team-skills"        # its own .agents/skills/ and adapters/
 exclude_skills = ["not-for-me"]   # optional; `skills = [...]` keeps only the ones listed
+
+[tidy]                            # optional; what `tidy` looks at (it has no default paths)
+scan = ["~/worktrees", "~/scratch"]  # each entry is a candidate; a folder of checkouts is a group
+repos = ["~/src/*"]               # linked worktrees of these repositories are candidates too
+min_age_days = 1                  # anything active more recently is left alone
+artifact_days = 14                # build output (target, node_modules, ...) idle this long is reclaimable
+backup_dir = "~/backup"           # where unpushed or uncommitted work should be copied first
 ```
 Each layer's `adapters/*.toml` tells `resolve` how a repository is verified and landed. An adapter
 matches on the origin URL or the repository root path; when several match, the last one wins.
@@ -64,6 +71,12 @@ im-stack check [--public-guard] [--self-contained]
                                # validate skills, adapters and gate scripts; --public-guard: forbidden terms;
                                # --self-contained: every file/script/playbook/skill/§ the docs name exists here
 im-stack audit [--days 60]     # generate anonymized telemetry digest (max 2 proposals)
+im-stack own DIR --purpose TEXT [--days 7]
+                               # mark a worktree or scratch dir as in use by this agent session
+im-stack tidy [--scan DIR] [--repos GLOB] [--json]
+                               # report what sessions left behind and what one rule table would do
+                               # with it: keep, backup, remove, remove-worktree, reclaim, review,
+                               # stale-record. It changes nothing.
 ```
 
 ## License

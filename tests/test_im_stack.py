@@ -180,6 +180,17 @@ class ImStackTests(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("adapter     : my-service (layer: team)", r.stdout)
             self.assertIn("verify      : make lint, make test", r.stdout)
+            # The documented [tidy] section, pointed at temp dirs: one empty scratch dir.
+            (p / "wt").mkdir()
+            (p / "scratch" / "old").mkdir(parents=True)
+            cfg.write_text(layers_toml.replace("~/src/team-skills", str(layer))
+                           .replace("~/worktrees", str(p / "wt")).replace("~/scratch", str(p / "scratch"))
+                           .replace("~/src/*", str(p / "none-*")).replace("min_age_days = 1", "min_age_days = 0"),
+                           encoding="utf-8")
+            r = run_cli("tidy", "--config", str(cfg), "--json")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual([(Path(x["path"]).name, x["action"]) for x in json.loads(r.stdout)["rows"]],
+                             [("old", "remove")])
 
     def test_sync_prunes_stale_and_preserves_unmanaged(self):
         with tempfile.TemporaryDirectory() as td:
