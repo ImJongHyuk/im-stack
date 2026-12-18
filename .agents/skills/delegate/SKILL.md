@@ -32,7 +32,7 @@ Before you change anything, read the code the task touches. Then write, in at mo
 
 Then carry on. Ask only when a wrong guess would change what you build, reach other people, or be hard to undo; otherwise take the reasonable default and say which.
 
-End your report with exactly one status word on its own first line:
+Start your final report with exactly one status word on its own first line, then repeat the five lines above. The status words:
 - DONE: finished and verified.
 - DONE_WITH_CONCERNS: finished, but name what worries you.
 - BLOCKED: cannot finish; name what is missing and what you tried.
