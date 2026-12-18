@@ -30,8 +30,11 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-DEFAULT_CONFIG = Path.home() / ".config" / "im-stack" / "layers.toml"
-DEFAULT_STATE = Path.home() / ".local" / "state" / "im-stack" / "managed-links.json"
+# Standard per-user locations (XDG), so no default assumes anyone's directory layout.
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "im-stack"
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "im-stack"
+DEFAULT_CONFIG = CONFIG_DIR / "layers.toml"
+DEFAULT_STATE = STATE_DIR / "managed-links.json"
 DEFAULT_TARGETS = [
     Path.home() / ".claude" / "skills",
     Path.home() / ".agents" / "skills",
@@ -319,13 +322,117 @@ def cmd_resolve(args: argparse.Namespace) -> int:
         print(f"repo_root   : {repo_root}")
         print(f"branch      : {a.get('default_branch', 'main')}")
         print(f"push_policy : {a.get('push_policy', 'pr-only')}")
-        print(f"worktree    : {a.get('worktree_root', '~/dev/_wt')}")
+        print(f"worktree    : {a.get('worktree_root', '(not set)')}")
         print(f"verify      : {', '.join(a.get('verify', [])) or '(repo default)'}")
         if a.get("domain_skills"):
             print(f"skills      : {', '.join(a.get('domain_skills', []))}")
         if a.get("notes"):
             print(f"notes       : {a.get('notes')}")
     return 0
+
+
+# `check --self-contained`: a clone must be complete. What the skills, playbooks
+# and scripts tell an agent to run or read has to exist in the repository
+# itself (or, for a skill name, in a configured layer). Opt-in, because a
+# domain pack's skills legitimately name files in the repositories they serve.
+REF_EXTS = (".sh", ".py", ".md", ".toml", ".tsv", ".json", ".yml", ".yaml", ".txt")
+REF_SKIP_CHARS = set("<>*{}$~|@")
+FENCE_RE = re.compile(r"^```[^\n]*\n(.*?)^```", re.M | re.S)
+SPAN_RE = re.compile(r"`([^`\n]+)`")
+PATH_RE = re.compile(r"^[\w.-]+(/[\w.-]+)+/?$")
+SCRIPT_RE = re.compile(r"^[\w.-]+\.(sh|py)$")
+SECTION_RE = re.compile(r"(`[^`\n]+`|\b[\w-]*[./][\w./-]*|\broot)\s+§\s+([^.;,()`\n]+)")
+NAMED_RE = re.compile(r"`/?([\w-]+)`\s+(playbook|skill)\b")
+SLASH_RE = re.compile(r"`/([\w-]+)(?:\s+([\w-]+))?`")
+HEADING_RE = re.compile(r"^#+\s+(?:\d+\.\s+)?(.+?)\s*$", re.M)
+ADAPTED_RE = re.compile(r"\badapted from\b", re.I)
+NOTICES = "THIRD_PARTY_NOTICES.md"
+
+
+def _ref_sources(root: Path) -> list[Path]:
+    out = [root / n for n in ("README.md", "AGENTS.md") if (root / n).is_file()]
+    for d in (".agents/skills", "bin", "gates"):
+        if (root / d).is_dir():
+            out += sorted(p for p in (root / d).rglob("*") if p.is_file() and "__pycache__" not in p.parts)
+    return out
+
+
+def _resolve_ref(root: Path, src: Path, token: str) -> Path | None:
+    bases = [src.parent, root]
+    skills = root / ".agents" / "skills"
+    if skills in src.parents:
+        bases.insert(1, skills / src.relative_to(skills).parts[0])
+    for base in bases:
+        cand = base / token
+        if cand.exists():
+            return cand
+    return None
+
+
+def check_references(root: Path, layer_skills: set[str]) -> list[str]:
+    errors: list[str] = []
+    skills_dir = root / ".agents" / "skills"
+    skills = layer_skills | {p.name for p in skills_dir.iterdir() if (p / "SKILL.md").is_file()} if skills_dir.is_dir() else set(layer_skills)
+    playbooks = {pb.stem for pb in skills_dir.glob("*/playbooks/*.md")} if skills_dir.is_dir() else set()
+    tools = {p.name for d in ("bin", "gates") if (root / d).is_dir() for p in (root / d).iterdir()}
+    notices = (root / NOTICES).read_text(encoding="utf-8") if (root / NOTICES).is_file() else ""
+    for src in _ref_sources(root):
+        text = src.read_text(encoding="utf-8", errors="ignore")
+        rel = src.relative_to(root)
+
+        def err(pos: int, msg: str) -> None:
+            errors.append(f"{rel}:{text.count(chr(10), 0, pos) + 1}: {msg}")
+
+        spans = [(m.start(1), tok) for m in FENCE_RE.finditer(text) for tok in m.group(1).split()]
+        spans += [(m.start(1), tok) for m in SPAN_RE.finditer(FENCE_RE.sub(lambda f: " " * len(f.group(0)), text))
+                  for tok in m.group(1).split()]
+        for pos, tok in spans:
+            tok = tok.strip("\"'(),;:")
+            if not tok or REF_SKIP_CHARS & set(tok) or tok.startswith(("/", "-", ".", "http")) or "://" in tok:
+                continue
+            if PATH_RE.match(tok) and (tok.endswith("/") or tok.endswith(REF_EXTS)):
+                if _resolve_ref(root, src, tok) is None:
+                    err(pos, f"references `{tok}`, which is not in this repository")
+            elif SCRIPT_RE.match(tok) and tok not in tools and _resolve_ref(root, src, tok) is None:
+                err(pos, f"tells an agent to run `{tok}`, which is not in bin/ or gates/")
+        for m in SECTION_RE.finditer(text):
+            name, section = m.group(1).strip("`"), m.group(2).strip()
+            target = _resolve_ref(root, src, name)
+            if target is None or not target.is_file():
+                err(m.start(), f"cites `{name} § {section}`, but `{name}` is not a file in this repository")
+                continue
+            heads = [h.lower() for h in HEADING_RE.findall(target.read_text(encoding="utf-8", errors="ignore"))]
+            if not any(section.lower().startswith(h) for h in heads):
+                err(m.start(), f"cites `{name} § {section}`, but {name} has no such heading")
+        for m in NAMED_RE.finditer(text):
+            name, kind = m.groups()
+            # "`im-on` playbook" means one of that skill's playbooks.
+            is_family = (skills_dir / name / "playbooks").is_dir()
+            if (kind == "playbook" and name not in playbooks and not is_family) or (kind == "skill" and name not in skills):
+                err(m.start(), f"names the `{name}` {kind}, which does not exist")
+        if ADAPTED_RE.search(text) and str(rel) not in notices:
+            err(ADAPTED_RE.search(text).start(), f"credits another project but is not listed in {NOTICES}")
+        for m in SLASH_RE.finditer(text):
+            name, sub = m.groups()
+            if name not in skills:
+                err(m.start(), f"names `/{name}`, which is not a skill")
+            elif sub and (skills_dir / name / "playbooks").is_dir() and sub not in playbooks:
+                err(m.start(), f"names `/{name} {sub}`, but {name} has no {sub} playbook")
+    return errors
+
+
+def check_executables(root: Path) -> list[str]:
+    errors: list[str] = []
+    for d in ("bin", "gates"):
+        for p in sorted((root / d).glob("*")) if (root / d).is_dir() else []:
+            if not p.is_file():
+                continue
+            with p.open("rb") as f:
+                if f.read(2) != b"#!":
+                    errors.append(f"{p.relative_to(root)}: no shebang, so running it by name hands it to the shell")
+            if not os.access(p, os.X_OK):
+                errors.append(f"{p.relative_to(root)}: not executable")
+    return errors
 
 
 def cmd_check(args: argparse.Namespace) -> int:
@@ -341,6 +448,11 @@ def cmd_check(args: argparse.Namespace) -> int:
                     terr = tier_error(child / "SKILL.md", meta)
                     if terr:
                         errors.append(terr)
+
+    if args.self_contained:
+        layers, _ = load_layers(DEFAULT_CONFIG)
+        errors.extend(check_references(root, set(discover_skills(layers))))
+    errors.extend(check_executables(root))
 
     adir = root / "adapters"
     if adir.is_dir():
@@ -371,7 +483,8 @@ def cmd_check(args: argparse.Namespace) -> int:
         for e in errors:
             print(f"FAIL: {e}", file=sys.stderr)
         return 1
-    print(f"OK: {root} passed all checks" + (" (with public-guard)" if args.public_guard else ""))
+    extras = [n for n, on in (("public-guard", args.public_guard), ("self-contained", args.self_contained)) if on]
+    print(f"OK: {root} passed all checks" + (f" (with {', '.join(extras)})" if extras else ""))
     return 0
 
 
@@ -537,6 +650,9 @@ def main() -> int:
     p_chk = sub.add_parser("check", help="Validate skills, adapters, and optional public-safety boundary")
     p_chk.add_argument("--root", default=".")
     p_chk.add_argument("--public-guard", action="store_true")
+    p_chk.add_argument("--self-contained", action="store_true",
+                       help="every file, script, playbook, skill and § section the docs and scripts name must exist "
+                            "in this repository (for a kernel; a domain pack's skills name files in other repos)")
     p_chk.set_defaults(func=cmd_check)
 
     p_aud = sub.add_parser("audit", help="Run anonymized passive telemetry audit")
@@ -544,7 +660,7 @@ def main() -> int:
     p_aud.add_argument("--config", default=str(DEFAULT_CONFIG))
     p_aud.add_argument("--claude-dir", default=str(Path.home() / ".claude" / "projects"))
     p_aud.add_argument("--opencode-db", default=str(Path.home() / ".local" / "share" / "opencode" / "opencode.db"))
-    p_aud.add_argument("--out", default=str(Path.home() / "dev" / "_scratch" / "im-stack-audit"))
+    p_aud.add_argument("--out", default=str(STATE_DIR / "audit"))
     p_aud.set_defaults(func=cmd_audit)
 
     args = ap.parse_args()

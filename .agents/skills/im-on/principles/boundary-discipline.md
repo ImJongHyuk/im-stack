@@ -1,7 +1,7 @@
 # boundary-discipline
 
 Trigger: data or authority crosses a system edge.
-Enforced by: `scripts/AGENTS.md` (fail closed, one stderr line) and the guards it names.
+Enforced by: judgment; `im-stack` itself refuses an unreadable config with one stderr line naming the file.
 
 Validate at the boundary and trust inside. Boundaries here are CLI
 arguments, config and env files, hook payloads, network and provider

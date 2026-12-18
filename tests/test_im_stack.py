@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -8,13 +9,14 @@ ROOT = Path(__file__).resolve().parent.parent
 CLI = str(ROOT / "bin" / "im-stack")
 
 
-def run_cli(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run([CLI, *args], capture_output=True, text=True)
+def run_cli(*args: str, home: str | None = None) -> subprocess.CompletedProcess:
+    env = {**os.environ, "HOME": home} if home else None
+    return subprocess.run([CLI, *args], capture_output=True, text=True, env=env)
 
 
 class ImStackTests(unittest.TestCase):
     def test_kernel_check_passes_public_guard(self):
-        r = run_cli("check", "--root", str(ROOT), "--public-guard")
+        r = run_cli("check", "--root", str(ROOT), "--public-guard", "--self-contained")
         self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_public_guard_catches_leak_by_mutation(self):
@@ -87,6 +89,97 @@ class ImStackTests(unittest.TestCase):
             self.assertIn("invalid TOML", r.stderr)
             self.assertIn("broken.toml", r.stderr)
             self.assertNotIn("Traceback", r.stderr)
+
+    def test_check_flags_dangling_references_by_mutation(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            skill = root / ".agents" / "skills" / "demo"
+            skill.mkdir(parents=True)
+            (root / "README.md").write_text("# Readme\n\n## Install\n", encoding="utf-8")
+            body = ("---\nname: demo\ndescription: demo\n---\n"
+                    "Run `scripts/gate.sh`, then `helper.py`. See `README.md § {sec}`,\n"
+                    "the `{pb}` playbook and `/{cmd}`.\n")
+            (skill / "SKILL.md").write_text(body.format(sec="Usage", pb="ghost", cmd="nope"), encoding="utf-8")
+            # Opt-in: a domain pack's skills may name files in the repos they serve.
+            self.assertEqual(run_cli("check", "--root", td, home=td).returncode, 0)
+            r = run_cli("check", "--root", td, "--self-contained", home=td)
+            self.assertNotEqual(r.returncode, 0)
+            for needle in ("`scripts/gate.sh`", "`helper.py`", "README.md § Usage", "`ghost` playbook", "`/nope`"):
+                self.assertIn(needle, r.stderr)
+            (root / "scripts").mkdir()
+            (root / "scripts" / "gate.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+            (root / "gates").mkdir()
+            helper = root / "gates" / "helper.py"
+            helper.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            helper.chmod(0o755)
+            (skill / "playbooks").mkdir()
+            (skill / "playbooks" / "ghost.md").write_text("# ghost\n", encoding="utf-8")
+            (skill / "SKILL.md").write_text(body.format(sec="Install", pb="ghost", cmd="demo"), encoding="utf-8")
+            r = run_cli("check", "--root", td, "--self-contained", home=td)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_check_requires_notice_for_adapted_files_by_mutation(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            skill = root / ".agents" / "skills" / "demo"
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_text(
+                "---\nname: demo\ndescription: demo\n---\n<!-- Adapted from x (MIT) -->\n", encoding="utf-8")
+            r = run_cli("check", "--root", td, "--self-contained", home=td)
+            self.assertIn("not listed in THIRD_PARTY_NOTICES.md", r.stderr)
+            (root / "THIRD_PARTY_NOTICES.md").write_text(
+                "- `.agents/skills/demo/SKILL.md`\n", encoding="utf-8")
+            self.assertEqual(run_cli("check", "--root", td, "--self-contained", home=td).returncode, 0)
+
+    def test_check_flags_gate_without_shebang_by_mutation(self):
+        with tempfile.TemporaryDirectory() as td:
+            tool = Path(td) / "gates" / "tool.py"
+            tool.parent.mkdir()
+            tool.write_text("print('hi')\n", encoding="utf-8")
+            tool.chmod(0o644)
+            r = run_cli("check", "--root", td, "--self-contained", home=td)
+            self.assertIn("no shebang", r.stderr)
+            self.assertIn("not executable", r.stderr)
+            tool.write_text("#!/usr/bin/env python3\nprint('hi')\n", encoding="utf-8")
+            tool.chmod(0o755)
+            self.assertEqual(run_cli("check", "--root", td, "--self-contained", home=td).returncode, 0)
+
+    def test_resolve_assumes_no_personal_layout(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            repo = p / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            (p / "layer" / "adapters").mkdir(parents=True)
+            (p / "layer" / "adapters" / "a.toml").write_text(
+                '[adapter]\nname = "a"\n\n[match]\npath_regex = "/repo$"\n', encoding="utf-8")
+            cfg = p / "layers.toml"
+            cfg.write_text(f'[[layer]]\nname = "l"\npath = "{p / "layer"}"\n', encoding="utf-8")
+            r = run_cli("resolve", "--cwd", str(repo), "--config", str(cfg))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("adapter     : a", r.stdout)
+            self.assertNotIn("~/dev", r.stdout)
+
+    def test_readme_config_examples_work(self):
+        import re
+        blocks = re.findall(r"```toml\n(.*?)```", (ROOT / "README.md").read_text(encoding="utf-8"), re.S)
+        layers_toml = next(b for b in blocks if "[[layer]]" in b)
+        adapter_toml = next(b for b in blocks if "[adapter]" in b)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            repo = p / "my-service"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            layer = p / "team"
+            (layer / "adapters").mkdir(parents=True)
+            (layer / "adapters" / "my-service.toml").write_text(adapter_toml, encoding="utf-8")
+            # The documented layers file, pointed at this temp layer.
+            cfg = p / "layers.toml"
+            cfg.write_text(layers_toml.replace("~/src/team-skills", str(layer)), encoding="utf-8")
+            r = run_cli("resolve", "--cwd", str(repo), "--config", str(cfg))
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("adapter     : my-service (layer: team)", r.stdout)
+            self.assertIn("verify      : make lint, make test", r.stdout)
 
     def test_sync_prunes_stale_and_preserves_unmanaged(self):
         with tempfile.TemporaryDirectory() as td:

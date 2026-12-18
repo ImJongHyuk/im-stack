@@ -1,11 +1,11 @@
 # never-hand-the-human-a-check
 
 Trigger: about to ask "can you check", "should I", or "which approach".
-Enforced by: judgment; root § Continue or stop names the only four reasons to ask.
+Enforced by: judgment; the `delegate` preamble gives workers the same ask-only-when rule.
 
 If running something answers the question, run it. Behavior, timing,
 output, layout, whether a gate separates two cases: those are observations,
-and the `prototype` playbook settles them faster than a round trip.
+and a quick experiment settles them faster than a round trip.
 
 - Reversible work proceeds; present the result and let the owner redirect.
 - Ask only for an owner decision, an irreversible or destructive action, a

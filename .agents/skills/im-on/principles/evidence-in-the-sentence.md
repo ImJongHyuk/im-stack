@@ -1,7 +1,7 @@
 # evidence-in-the-sentence
 
 Trigger: any claim in a report, PR body, plan or reply.
-Enforced by: judgment; `reports/AGENTS.md` and `plans/AGENTS.md` state it as a rule.
+Enforced by: judgment; the `verify` skill's report shape and the `code-review` skill's file:line rule.
 
 Each claim carries its evidence or its label in the same sentence:
 measured (the command and exit code, the receipt, the file and line),

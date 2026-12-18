@@ -1,7 +1,7 @@
 # encode-lessons-in-structure
 
 Trigger: the same mistake twice, or writing the same instruction a second time.
-Enforced by: `harness/workflow-incidents.tsv` and `harness/check-workflow-incidents.py` (quick tier).
+Enforced by: the `reflect` playbook (gate first, prose last) and one `decision-log.sh` row per lesson.
 
 One occurrence is a note; two is a class. Fix a class at the highest rung
 that works:
@@ -12,8 +12,8 @@ that works:
 4. A test of the behavior.
 5. Prose last, only for a judgment call: nothing fails when it is skipped.
 
-Register it: a tier in `scripts/check-workbench.sh`, a git hook, or a guard
-rule, and a register row naming the mechanism and its test. When the lesson
+Register it: a check in the repository's verify gate, a git hook, or a guard
+rule, and a `decision-log.sh` row naming the mechanism and its test. When the lesson
 needs judgment and cannot be encoded, make the instruction prominent and add
 an example of the failure. If the fix is structural, the instruction is the
 symptom: delete the duplicate prose.

@@ -7,7 +7,7 @@ description: >
 license: MIT
 metadata:
   author: im-stack
-  version: "2.0.0"
+  version: "2.1.0"
   tier: core
 ---
 
@@ -37,4 +37,6 @@ Runs on the host agent's own model (no external review CLI required).
        --verdict <PASS|PASS+NOTES|FAIL> --reviewer "<runtime, model>" \
        --independence <other-runtime|single-family> --out <workdir/receipt.json>
      ```
+     The receipt survives a rebase that touches only other files; anyone can
+     re-judge it with `review-receipt.py check <receipt.json> --head <head> --base <base>`.
 5. Do not edit code unless the caller explicitly asked to fix findings.

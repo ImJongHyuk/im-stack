@@ -1,7 +1,7 @@
 # explain-the-number
 
 Trigger: before trusting, reporting or acting on a measured number.
-Enforced by: judgment; the `measurement` playbook carries the checklist.
+Enforced by: judgment; the `investigation` playbook separates measured from inferred and checks an alternative explanation.
 
 - Ask "why not double?" Name what bounds the result (a core, a lock, the
   disk, the network, the load generator, a rate limit) from a profile or

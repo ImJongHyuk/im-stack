@@ -6,8 +6,8 @@ Enforced by: judgment; the `feature` playbook starts from the data shape.
 Name the data shape first, then encode the domain in a structure instead
 of scattering it across conditionals.
 
-- A table, registry or map instead of branching spread across files (the
-  verify.sh rows and the token routing table are the house examples).
+- A table, registry or map instead of branching spread across files (a repo
+  adapter's `verify` list is one: the gate is data, not code).
 - A state machine instead of booleans that must stay in sync.
 - A parser into a typed record at the boundary instead of repeated shape
   assumptions.

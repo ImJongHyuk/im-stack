@@ -1,7 +1,7 @@
 # one-writer-per-artifact
 
 Trigger: two actors could write one file, branch, key, stack or workdir.
-Enforced by: `scripts/worktree.sh`, `scripts/agent-workdir.sh`, root § Throughput and ownership.
+Enforced by: the `delegate` skill (disjoint owned paths, one worktree per worker) and the `orchestrate` playbook.
 
 First ask whether the actors need the same mutable object. Usually they
 do not: give each its own worktree, branch, agent workdir and output file,

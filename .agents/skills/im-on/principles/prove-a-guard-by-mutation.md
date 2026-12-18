@@ -1,7 +1,7 @@
 # prove-a-guard-by-mutation
 
 Trigger: writing a check, hook, guard or gate.
-Enforced by: `harness/AGENTS.md` § Writing a check; mutation cases kept in `harness/tests/`.
+Enforced by: judgment; im-stack applies it to itself (AGENTS.md rule, mutation cases in `tests/`).
 
 Make the smallest change the check exists to catch, watch it fail, then
 restore. A check that passes its own mutation is not a check.

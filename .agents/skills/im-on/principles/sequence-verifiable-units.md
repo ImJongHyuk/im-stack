@@ -1,7 +1,7 @@
 # sequence-verifiable-units
 
 Trigger: multi-step work, a sweep or migration, a stack of PRs.
-Enforced by: judgment; root § Races (small fast-merging PRs when others are active).
+Enforced by: judgment; the `ship` playbook lands one verified unit at a time.
 
 Order the work as small units that each end in a state you can check, and
 do not start the next until the current one is green.
