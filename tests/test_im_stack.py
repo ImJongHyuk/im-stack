@@ -34,6 +34,45 @@ class ImStackTests(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("public-guard", r.stderr)
 
+    def test_check_flags_unknown_tier_by_mutation(self):
+        with tempfile.TemporaryDirectory() as td:
+            skill = Path(td) / ".agents" / "skills" / "demo" / "SKILL.md"
+            skill.parent.mkdir(parents=True)
+
+            def write(tier_block: str) -> subprocess.CompletedProcess:
+                skill.write_text(
+                    f"---\nname: demo\ndescription: demo\n{tier_block}---\n# Demo\n",
+                    encoding="utf-8",
+                )
+                return run_cli("check", "--root", td)
+
+            self.assertEqual(write("").returncode, 0)  # missing tier is allowed
+            self.assertEqual(write("metadata:\n  tier: critical-rare\n").returncode, 0)
+            r = write("metadata:\n  tier: critcal-rare\n")
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("metadata.tier 'critcal-rare'", r.stderr)
+
+    def test_sync_warns_on_unknown_tier_but_still_links(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            layer = p / "layer1"
+            (layer / ".agents" / "skills" / "s1").mkdir(parents=True)
+            (layer / ".agents" / "skills" / "s1" / "SKILL.md").write_text(
+                "---\nname: s1\ndescription: one\nmetadata:\n  tier: bogus\n---\n# S1\n",
+                encoding="utf-8",
+            )
+            target = p / "target-skills"
+            cfg = p / "layers.toml"
+            cfg.write_text(
+                f'[sync]\ntargets = ["{target}"]\n\n[[layer]]\nname = "l1"\npath = "{layer}"\n',
+                encoding="utf-8",
+            )
+            r = run_cli("sync", "--config", str(cfg), "--state", str(p / "s.json"), "--no-bin")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("WARN", r.stderr)
+            self.assertIn("tier=bogus", r.stdout)
+            self.assertTrue((target / "s1").is_symlink())
+
     def test_sync_prunes_stale_and_preserves_unmanaged(self):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
