@@ -22,11 +22,13 @@ import glob
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import time
 import tomllib
 from collections import Counter
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -629,6 +631,357 @@ def cmd_audit(args: argparse.Namespace) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------
+# tidy / own: what sessions and their workers left behind.
+#
+# `own` marks a directory with the session that created it and until when it
+# is in use. `tidy` classifies every candidate with one rule table and, for
+# now, only reports: nothing is removed, moved or backed up.
+# ---------------------------------------------------------------------------
+OWNER_FILE = "im-owner.json"
+IDENTITY_VARS = ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")
+ARTIFACT_DIRS = ("target", "node_modules", ".venv", "dist", "build", ".next")
+
+
+def _git(path: Path, *args: str) -> tuple[int, str]:
+    # --no-optional-locks: a report must not refresh the index (it is read as activity).
+    proc = subprocess.run(["git", "--no-optional-locks", "-C", str(path), *args],
+                          capture_output=True, text=True)
+    return proc.returncode, proc.stdout.strip()
+
+
+def _iso(t: dt.datetime) -> str:
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def owner_file(path: Path) -> Path:
+    """Inside a work tree: its private git dir (never shows as a change, goes
+    away with `git worktree remove`). Elsewhere: a dot file in the directory."""
+    rc_top, top = _git(path, "rev-parse", "--show-toplevel")
+    rc_gd, git_dir = _git(path, "rev-parse", "--absolute-git-dir")
+    if rc_top == 0 and rc_gd == 0 and Path(top).resolve() == path.resolve():
+        return Path(git_dir) / OWNER_FILE
+    return path / f".{OWNER_FILE}"
+
+
+def read_owner(path: Path) -> dict[str, Any] | None:
+    f = owner_file(path)
+    try:
+        data = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and data.get("expires_at") else None
+
+
+def cmd_own(args: argparse.Namespace) -> int:
+    path = Path(os.path.expanduser(args.path)).resolve()
+    if not path.is_dir():
+        print(f"im-stack own: {path} is not a directory", file=sys.stderr)
+        return 2
+    ids = {v: os.environ.get(v, "") for v in IDENTITY_VARS}
+    session = args.session or next((v for v in ids.values() if v), "")
+    if not session:
+        print("im-stack own: no session id in the environment; pass --session", file=sys.stderr)
+        return 2
+    now = dt.datetime.now(dt.timezone.utc)
+    record = {"path": str(path), "session": session, "ids": ids, "purpose": args.purpose,
+              "created_at": _iso(now), "expires_at": _iso(now + dt.timedelta(days=args.days))}
+    f = owner_file(path)
+    f.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    print(f"owned: {path} by {session} until {record['expires_at']} (marker: {f})")
+    return 0
+
+
+def _tree_size(path: Path) -> int:
+    total = 0
+    stack = [path]
+    while stack:
+        try:
+            with os.scandir(stack.pop()) as it:
+                for e in it:
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append(Path(e.path))
+                        else:
+                            total += e.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return total
+
+
+def _last_activity(paths: list[Path]) -> float:
+    """Newest mtime among the given paths and their direct entries."""
+    newest = 0.0
+    for p in paths:
+        try:
+            newest = max(newest, p.stat().st_mtime)
+            if p.is_dir() and not p.is_symlink():
+                with os.scandir(p) as it:
+                    for e in it:
+                        try:
+                            newest = max(newest, e.stat(follow_symlinks=False).st_mtime)
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+    return newest
+
+
+def _human(n: int) -> str:
+    for unit in ("B", "K", "M", "G", "T"):
+        if n < 1024 or unit == "T":
+            return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"
+        n /= 1024
+    return str(n)
+
+
+def _home(p: Path | str) -> str:
+    s, h = str(p), str(Path.home())
+    return "~" + s[len(h):] if s == h or s.startswith(h + os.sep) else s
+
+
+@dataclass
+class TidyFacts:
+    path: Path
+    kind: str                      # "empty" | "git" | "dir" | "missing"
+    linked: bool = False           # a linked worktree: `git worktree remove` applies
+    owner: dict[str, Any] | None = None
+    owner_active: bool = False
+    idle_days: float = 0.0
+    size: int = 0
+    branch: str = ""
+    base: str = ""
+    dirty: int = 0
+    ignored: list[str] = field(default_factory=list)  # ignored paths other than build output
+    unpushed: int = 0
+    merged: bool = False
+    committed: bool = True         # the branch moved after it was created
+    upstream_gone: bool = False
+    old_artifacts: list[tuple[str, int, float]] = field(default_factory=list)
+    young_artifacts: list[tuple[str, int, float]] = field(default_factory=list)
+    note: str = ""
+
+
+def _artifact_list(items: list[tuple[str, int, float]]) -> str:
+    return ", ".join(f"{n} {_human(b)} ({d:.0f}d idle)" for n, b, d in items)
+
+
+# One table, first match wins. Removal is never decided while anything could be
+# lost: an owner in time, recent activity, or unpushed or uncommitted work
+# stops it before a removal rule is reached.
+TIDY_RULES: list[tuple[str, Any, Any]] = [
+    ("stale-record", lambda f, c: f.kind == "missing",
+     lambda f, c: f"a worker record points here, but the directory is gone ({f.note})"),
+    ("keep", lambda f, c: f.owner_active,
+     lambda f, c: f"owned by {f.owner.get('session')} until {str(f.owner.get('expires_at'))[:10]}"
+                  + (f" ({f.owner.get('purpose')})" if f.owner.get("purpose") else "")),
+    ("keep", lambda f, c: f.idle_days < c["min_age_days"],
+     lambda f, c: f"active {f.idle_days:.1f}d ago, no owner marker: too recent to judge"),
+    ("remove", lambda f, c: f.kind == "empty", lambda f, c: "empty directory"),
+    ("backup", lambda f, c: f.kind == "git" and (f.unpushed > 0 or f.dirty > 0),
+     lambda f, c: f"{f.unpushed} unpushed commit(s), {f.dirty} uncommitted path(s) on {f.branch}: "
+                  f"back up to {c['backup_dir'] or '<backup_dir not set>'} before anything else"),
+    ("remove-worktree", lambda f, c: f.kind == "git" and f.linked and (f.merged or f.upstream_gone),
+     lambda f, c: f"{f.branch} " + ((f"is merged into {f.base}" if f.committed
+                                       else f"has no commits since it was created from {f.base}")
+                                      if f.merged else "is gone from its remote")
+                  + "; clean, nothing unpushed"
+                  + (f"; ignored files go with it: {', '.join(f.ignored[:3])}"
+                     + (f" (+{len(f.ignored) - 3})" if len(f.ignored) > 3 else "") if f.ignored else "")),
+    ("reclaim", lambda f, c: f.kind == "git" and bool(f.old_artifacts),
+     lambda f, c: "rebuildable: " + _artifact_list(f.old_artifacts)),
+    ("review", lambda f, c: f.kind == "dir", lambda f, c: "not a git checkout and no owner: decide by hand"),
+    ("keep", lambda f, c: True,
+     lambda f, c: "nothing to reclaim" + (f"; artifacts still in use: {_artifact_list(f.young_artifacts)}"
+                                          if f.young_artifacts else "")),
+]
+
+
+def classify(f: TidyFacts, cfg: dict[str, Any]) -> tuple[str, str]:
+    for action, when, why in TIDY_RULES:
+        if when(f, cfg):
+            return action, why(f, cfg)
+    raise AssertionError("the last rule matches everything")
+
+
+def _base_ref(path: Path) -> str:
+    rc, head = _git(path, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD")
+    if rc == 0 and head:
+        return head
+    for cand in ("origin/main", "origin/master"):
+        if _git(path, "rev-parse", "--verify", "--quiet", cand)[0] == 0:
+            return cand
+    return ""
+
+
+def tidy_facts(path: Path, cfg: dict[str, Any], orca_active: dict[str, str]) -> TidyFacts:
+    if not path.exists():
+        return TidyFacts(path=path, kind="missing")
+    f = TidyFacts(path=path, kind="dir")
+    try:
+        if not any(path.iterdir()):
+            f.kind = "empty"
+    except OSError:
+        pass
+    owner = read_owner(path)
+    now = time.time()
+    if owner:
+        f.owner = owner
+        try:
+            exp = dt.datetime.strptime(owner["expires_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
+            f.owner_active = exp.timestamp() > now
+        except ValueError:
+            f.owner_active = False
+    if str(path) in orca_active:
+        f.owner, f.owner_active = {"session": f"orca worker {orca_active[str(path)]}", "expires_at": "while running"}, True
+    activity = [path]
+    if f.kind != "empty" and (path / ".git").exists():
+        rc, git_dir = _git(path, "rev-parse", "--absolute-git-dir")
+        if rc == 0:
+            f.kind = "git"
+            f.linked = (path / ".git").is_file()
+            gd = Path(git_dir)
+            activity += [gd / "index", gd / "HEAD", gd / "logs" / "HEAD"]
+            f.branch = _git(path, "rev-parse", "--abbrev-ref", "HEAD")[1] or "?"
+            status = _git(path, "status", "--porcelain", "--ignored=matching")[1].splitlines()
+            f.dirty = len([l for l in status if l.strip() and not l.startswith("!!")])
+            f.ignored = [l[3:].rstrip("/") for l in status if l.startswith("!!")
+                         and l[3:].rstrip("/").split("/")[0] not in ARTIFACT_DIRS]
+            f.unpushed = int(_git(path, "rev-list", "--count", "HEAD", "--not", "--remotes")[1] or 0)
+            f.base = _base_ref(path)
+            if f.base:
+                f.merged = _git(path, "merge-base", "--is-ancestor", "HEAD", f.base)[0] == 0
+            if f.branch not in ("HEAD", "?"):
+                f.committed = len(_git(path, "reflog", "show", "--format=%H",
+                                       f"refs/heads/{f.branch}")[1].splitlines()) > 1
+                f.upstream_gone = _git(path, "for-each-ref", "--format=%(upstream:track)",
+                                       f"refs/heads/{f.branch}")[1] == "[gone]"
+            for name in ARTIFACT_DIRS:
+                a = path / name
+                if a.is_dir() and not a.is_symlink():
+                    idle = (now - _last_activity([a])) / 86400
+                    item = (name, _tree_size(a), idle)
+                    (f.old_artifacts if idle >= cfg["artifact_days"] else f.young_artifacts).append(item)
+    f.idle_days = max(0.0, (now - _last_activity(activity)) / 86400)
+    f.size = _tree_size(path) if f.kind != "empty" else 0
+    return f
+
+
+def orca_workers() -> tuple[dict[str, str], list[tuple[str, str]], str]:
+    """(active path -> dispatch, [(missing path, dispatch)], note) from `orca orchestration worker-list`."""
+    if not shutil.which("orca"):
+        return {}, [], ""
+    try:
+        out = subprocess.run(["orca", "orchestration", "worker-list"], capture_output=True, text=True,
+                             timeout=30).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {}, [], f"orca worker-list failed: {exc}"
+    active: dict[str, str] = {}
+    missing: list[tuple[str, str]] = []
+    for line in out.splitlines():
+        kv = dict(tok.split("=", 1) for tok in line.split() if "=" in tok)
+        ws = kv.get("workspace", "")
+        if "::" not in ws:
+            continue
+        path = str(Path(ws.split("::", 1)[1]).resolve())
+        dispatch = kv.get("dispatchId", "?")
+        if kv.get("liveness", "exited") != "exited":
+            active[path] = dispatch
+        elif not Path(path).exists():
+            missing.append((path, f"{dispatch}, state={kv.get('state', '?')}"))
+    return active, missing, ""
+
+
+def tidy_candidates(scan: list[Path], repo_globs: list[str]) -> list[Path]:
+    """Entries of the scan dirs plus linked worktrees of the repos. Dot entries
+    belong to tools and are skipped. A plain directory that holds checkouts
+    (`<root>/<repo>/<branch>`) is a group: its entries are the candidates, and
+    the group itself only when it is empty, so a group is never judged with
+    the worktrees inside it."""
+    seen: dict[str, Path] = {}
+
+    def add(p: Path) -> None:
+        seen.setdefault(str(p.resolve()), p.resolve())
+
+    def entries(d: Path) -> list[Path]:
+        try:
+            return [c for c in sorted(d.iterdir())
+                    if c.is_dir() and not c.is_symlink() and not c.name.startswith(".")]
+        except OSError:
+            return []
+
+    for d in scan:
+        for child in entries(d):
+            subs = [] if (child / ".git").exists() else entries(child)
+            if any((s / ".git").exists() for s in subs):
+                for s in subs:
+                    add(s)
+                try:
+                    if not any(c for c in child.iterdir() if c.is_dir() or c.is_file()):
+                        add(child)
+                except OSError:
+                    pass
+            else:
+                add(child)
+    for g in repo_globs:
+        for repo in sorted(glob.glob(os.path.expanduser(g))):
+            rc, out = _git(Path(repo), "worktree", "list", "--porcelain")
+            if rc != 0:
+                continue
+            trees = [l.split(" ", 1)[1] for l in out.splitlines() if l.startswith("worktree ")]
+            for wt in trees[1:]:  # the first is the main checkout itself
+                seen.setdefault(str(Path(wt).resolve()), Path(wt).resolve())
+    return list(seen.values())
+
+
+def cmd_tidy(args: argparse.Namespace) -> int:
+    config_path = Path(os.path.expanduser(args.config))
+    tcfg = load_toml(config_path).get("tidy", {}) if config_path.is_file() else {}
+    scan = [Path(os.path.expanduser(d)) for d in (args.scan or tcfg.get("scan", []))]
+    repos = list(args.repos or tcfg.get("repos", []))
+    if not scan and not repos:
+        print("im-stack tidy: nothing to scan; set [tidy] scan/repos in layers.toml or pass --scan/--repos",
+              file=sys.stderr)
+        return 2
+    backup = tcfg.get("backup_dir", "")
+    cfg = {
+        "min_age_days": args.min_age_days if args.min_age_days is not None else float(tcfg.get("min_age_days", 1)),
+        "artifact_days": args.artifact_days if args.artifact_days is not None else float(tcfg.get("artifact_days", 14)),
+        "backup_dir": _home(Path(os.path.expanduser(backup))) if backup else "",
+    }
+    active, missing, note = orca_workers()
+    rows = []
+    for path in tidy_candidates(scan, repos):
+        f = tidy_facts(path, cfg, active)
+        action, reason = classify(f, cfg)
+        freed = (f.size if action in ("remove", "remove-worktree")
+                 else sum(b for _, b, _ in f.old_artifacts) if action == "reclaim" else 0)
+        rows.append({"action": action, "path": str(path), "size": f.size, "frees": freed, "reason": reason})
+    roots = [str(d.resolve()) for d in scan]
+    for path, dispatch in missing:
+        if not any(path.startswith(r + os.sep) for r in roots):
+            continue  # outside what this report covers
+        f = TidyFacts(path=Path(path), kind="missing", note=dispatch)
+        action, reason = classify(f, cfg)
+        rows.append({"action": action, "path": path, "size": 0, "frees": 0, "reason": reason})
+    order = ["backup", "remove-worktree", "remove", "reclaim", "stale-record", "review", "keep"]
+    rows.sort(key=lambda r: (order.index(r["action"]), r["path"]))
+    if args.json:
+        print(json.dumps({"report_only": True, "config": cfg, "rows": rows}, indent=2))
+        return 0
+    print("im-stack tidy: report only, nothing was changed (branch state as of the last fetch)")
+    if note:
+        print(f"note: {note}")
+    for r in rows:
+        print(f"  {r['action']:<15} {_human(r['size']):>7}  {_home(r['path'])}\n  {'':<15} {'':>7}  {r['reason']}")
+    total = sum(r["frees"] for r in rows)
+    need = sum(1 for r in rows if r["action"] == "backup")
+    print(f"would free {_human(total)}; {need} path(s) need a backup first; {len(rows)} path(s) checked")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(prog="im-stack", description="Portable agent harness kernel CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -662,6 +1015,22 @@ def main() -> int:
     p_aud.add_argument("--opencode-db", default=str(Path.home() / ".local" / "share" / "opencode" / "opencode.db"))
     p_aud.add_argument("--out", default=str(STATE_DIR / "audit"))
     p_aud.set_defaults(func=cmd_audit)
+
+    p_own = sub.add_parser("own", help="Mark a worktree or scratch directory as in use by this session")
+    p_own.add_argument("path")
+    p_own.add_argument("--purpose", default="")
+    p_own.add_argument("--days", type=float, default=7, help="in use for this many days (default 7)")
+    p_own.add_argument("--session", help="owner id; defaults to the agent session id in the environment")
+    p_own.set_defaults(func=cmd_own)
+
+    p_tidy = sub.add_parser("tidy", help="Report what sessions left behind and what would be cleaned (changes nothing)")
+    p_tidy.add_argument("--config", default=str(DEFAULT_CONFIG))
+    p_tidy.add_argument("--scan", action="append", help="directory whose entries are candidates (repeatable)")
+    p_tidy.add_argument("--repos", action="append", help="glob of repositories whose linked worktrees are candidates")
+    p_tidy.add_argument("--min-age-days", type=float, help="leave anything active more recently alone (default 1)")
+    p_tidy.add_argument("--artifact-days", type=float, help="build output idle this long is reclaimable (default 14)")
+    p_tidy.add_argument("--json", action="store_true")
+    p_tidy.set_defaults(func=cmd_tidy)
 
     args = ap.parse_args()
     return args.func(args)
