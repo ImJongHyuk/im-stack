@@ -3,59 +3,54 @@
 # requires-python = ">=3.13"
 # dependencies = []
 # ///
-"""A review verdict bound to the patch it reviewed. Run it through scripts/review-receipt.sh.
+"""A review verdict bound to the exact change it reviewed.
 
-    write --repo <checkout> --base <ref> --head <ref> --verdict <PASS|PASS+NOTES|FAIL>
-          --reviewer "<runtime, model, effort>" --independence <other-runtime|single-family>
-          [--report <file>] --out <receipt.json>
-    check <receipt.json> --head <sha> [--base <ref>] [--as-merger]
+    review-receipt.py write --repo <checkout> --base <ref> --head <ref>
+          --verdict <PASS|PASS+NOTES|FAIL> --reviewer "<runtime, model, effort>"
+          --independence <other-runtime|single-family> [--report <file>] --out <receipt.json>
+    review-receipt.py check <receipt.json> --head <ref> [--base <ref>] [--repo <checkout>]
+          [--as-merger | --author <session-id> ...]
+    review-receipt.py summary <receipt.json>
 
-WHY. A verdict covers a patch, not a SHA: a rebase moves every commit without
+WHY. A verdict covers a change, not a SHA: a rebase moves every commit without
 changing what was reviewed, and a one-line push after the review changes it
-without changing the branch name. `scripts/patch-id.sh` existed from 2026-10-22
-and the review report carried its output as text, but nothing read it back, so
-a merge could cite a review of a different change (gap found 2026-10-26).
-`check` is what `scripts/pr-merge-gate.sh --review` runs.
+without changing the branch name. So the receipt records the change itself:
+for every path that merge-base(<base>, <head>)..<head> touches, its mode and
+blob before and after (`file_images`). `change_id` is the SHA-256 of that
+table, for quoting in a PR.
 
-`check` passes when the verdict is PASS or PASS+NOTES and the patch-id of
-merge-base(<base>, head)..head equals the recorded one. The merge gate passes
-the pull request's own merge-base (from GitHub), so a review of a smaller
-range than the PR -- the last commit only -- never approves the whole PR, and a
-rebase that keeps the patch keeps the verdict. Test receipts are never carried
-this way; the merge gate still wants a gate receipt for the exact head.
+`check` passes when the verdict is PASS or PASS+NOTES and the change between
+merge-base(<base>, <head>) and <head> has exactly the recorded file images.
+Consequences, all intended:
+- A rebase over commits that touch only other files keeps the verdict.
+- A rebase over a base that changed one of the reviewed files needs a new
+  review, even if the diff text is the same: the same edit can mean
+  something else in a different file.
+- Whitespace counts (indentation is syntax in Python and YAML), file order
+  does not.
+- A review of a smaller range than the PR (the last commit only) never
+  approves the whole PR, because the check runs over the PR's own range.
+Test results are never carried over this way; gates re-run at the new head.
 
-`--head` and `--base` are resolved to commits in `--repo` itself before the
-shared object store is used: in a linked worktree `HEAD` is that worktree's,
-never the control checkout's. Only a plain shared ref (`origin/main`,
-a branch or tag name) keeps its name, so a later check follows a rebase; any
-other expression (`HEAD~1`, `@{u}`, a SHA) is stored as the commit it named
-(review findings N4 and R4, 2026-10-26).
+Refs are resolved in `--repo` (default: the current directory), so in a
+linked worktree `HEAD` is that worktree's. When writing, a plain shared ref
+(`origin/main`, a branch or tag name) keeps its name, so a later check follows
+a rebase; any other expression (`HEAD~1`, `@{u}`, a SHA) is stored as the
+commit it named.
 
-The fingerprint is two parts, both of which must match. `git patch-id
---verbatim` (through patch-id.sh): file order does not matter, whitespace does,
-because indentation is syntax in Python and YAML. And, for every changed
-path, its blob before and after the change (`file_images`): patch-id ignores
-where a hunk applies, so the same edit moved to another function kept the id
-(R3), and a rebase over a main that changed the same file can end in the same
-file while the PR now changes something else (T1). A rebase over commits that
-touch only other files keeps both parts and so keeps the verdict; one that
-touches the PR's files needs a new review.
+Independence is `other-runtime` (another runtime family reviewed) or
+`single-family` (another session of the same runtime). The receipt records
+who wrote it: both CLAUDE_CODE_SESSION_ID and CODEX_THREAD_ID, because a Codex
+reviewer started from a Claude Code shell inherits the Claude id. A check with
+an author (`--as-merger` uses this session's ids, `--author` names another
+session's) refuses a receipt the author wrote: every id the writer carries is
+one the author carries.
 
-Independence is `other-runtime` or `single-family` (another session of the same
-runtime family; root AGENTS.md § Agent model choice). A receipt records who
-wrote it: both CLAUDE_CODE_SESSION_ID and CODEX_THREAD_ID, because a Codex
-reviewer started from a Claude Code shell inherits the Claude id. When the
-merging session (`--as-merger`, which the merge gate always is) has the same
-identity as the writer, the receipt is the author's own review and is refused
-whatever its label. Precisely: it is the author's own review when every id the
-writer carries is one the author carries. The author defaults to the merging
-session; a release owner merging another session's PR names the implementing
-session (its `agent-workdir.sh` OWNER `session=`) with `--author <id>`.
+Needs only git (>= 2.31) and Python >= 3.13. The idea of a rebase-surviving
+verdict is adapted from pstack's shipping playbook (cursor/plugins, MIT).
 
 Exit codes: 0 pass, 1 a refusal, 2 bad input.
 """
-
-from __future__ import annotations
 
 import argparse
 import datetime
@@ -67,12 +62,12 @@ import sys
 from pathlib import Path
 from typing import Any
 
-SCHEMA = "im-stack/review-receipt/v4"  # v4: patch-id plus each changed file's before and after
+SCHEMA = "im-stack/review-receipt/v5"  # v5: change_id from file_images; no git patch-id
 VERDICTS = ("PASS", "PASS+NOTES", "FAIL")
 PASSING = ("PASS", "PASS+NOTES")
 INDEPENDENCE = ("other-runtime", "single-family")
 IDENTITY_VARS = ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")
-PATCH_ID = Path(__file__).resolve().parents[1] / "patch-id.sh"
+HEX = set("0123456789abcdef")
 
 
 class ReceiptError(Exception):
@@ -91,17 +86,6 @@ def identity() -> dict[str, str]:
     return {var: os.environ.get(var, "") for var in IDENTITY_VARS}
 
 
-def patch_id(git_dir: str, base: str, head: str) -> tuple[str, str]:
-    """(patch-id, full head sha) from scripts/patch-id.sh: one algorithm, not two."""
-
-    proc = subprocess.run([str(PATCH_ID), git_dir, base, head], text=True,
-                          capture_output=True, check=False)
-    if proc.returncode != 0:
-        raise ReceiptError(proc.stderr.strip() or f"patch-id.sh exit {proc.returncode}")
-    pid, sha = proc.stdout.split()
-    return pid, sha
-
-
 def common_dir(repo: str) -> str:
     proc = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
     if proc.returncode != 0:
@@ -109,10 +93,19 @@ def common_dir(repo: str) -> str:
     return proc.stdout.strip()
 
 
+def resolve(repo: str, ref: str) -> str:
+    proc = git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
+    if proc.returncode != 0:
+        raise ReceiptError(f"{ref} is not a commit in {repo}; fetch it there, then re-run")
+    return proc.stdout.strip()
+
+
 def file_images(git_dir: str, base: str, head: str) -> dict[str, list[str]]:
-    """path -> [blob before, blob after] for every path merge-base..head changes."""
+    """path -> [mode:blob before, mode:blob after] for every path merge-base..head changes."""
 
     merge_base = git(git_dir, "merge-base", base, head).stdout.strip()
+    # --ignore-submodules=none: a repository's diff.ignoreSubmodules or a
+    # .gitmodules `ignore` would otherwise drop a changed pin from the change.
     proc = git(git_dir, "diff", "--raw", "--no-renames", "-z", "--no-abbrev",
                "--ignore-submodules=none", merge_base, head)
     if proc.returncode != 0 or not merge_base:
@@ -128,6 +121,11 @@ def file_images(git_dir: str, base: str, head: str) -> dict[str, list[str]]:
     return out
 
 
+def change_id(images: dict[str, list[str]]) -> str:
+    canonical = json.dumps(images, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def shared_ref(repo: str, git_dir: str, ref: str, sha: str) -> bool:
     """A plain branch, remote-tracking or tag name that names the same commit everywhere."""
 
@@ -139,13 +137,6 @@ def shared_ref(repo: str, git_dir: str, ref: str, sha: str) -> bool:
     return git(git_dir, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}").stdout.strip() == sha
 
 
-def resolve(repo: str, ref: str) -> str:
-    proc = git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
-    if proc.returncode != 0:
-        raise ReceiptError(f"{ref} is not a commit in {repo}")
-    return proc.stdout.strip()
-
-
 def write(args: argparse.Namespace) -> int:
     if args.verdict not in VERDICTS:
         raise ReceiptError(f"--verdict must be one of {', '.join(VERDICTS)}")
@@ -154,18 +145,19 @@ def write(args: argparse.Namespace) -> int:
     if not args.reviewer.strip():
         raise ReceiptError("--reviewer names the runtime, model and effort that reviewed")
     git_dir = common_dir(args.repo)
-    base_sha, head_sha = resolve(args.repo, args.base), resolve(args.repo, args.head)
-    pid, head = patch_id(git_dir, base_sha, head_sha)
+    base_sha, head = resolve(args.repo, args.base), resolve(args.repo, args.head)
+    images = file_images(git_dir, base_sha, head)
+    if not images:
+        raise ReceiptError(f"{args.base}..{args.head} changes nothing; there is nothing to review")
     merge_base = git(git_dir, "merge-base", base_sha, head).stdout.strip()
     base_ref = args.base if shared_ref(args.repo, git_dir, args.base, base_sha) else base_sha
     receipt: dict[str, Any] = {
         "schema": SCHEMA,
-        "git_dir": git_dir,
         "base_ref": base_ref,
         "merge_base": merge_base,
         "head_sha": head,
-        "patch_id": pid,
-        "file_images": file_images(git_dir, base_sha, head),
+        "change_id": change_id(images),
+        "file_images": images,
         "verdict": args.verdict,
         "reviewer": args.reviewer.strip(),
         "independence": args.independence,
@@ -181,7 +173,7 @@ def write(args: argparse.Namespace) -> int:
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-    print(f"review receipt: {out} ({args.verdict} at {head[:12]}, patch-id {pid[:12]})")
+    print(f"review receipt: {out} ({args.verdict} at {head[:12]}, change {receipt['change_id'][:12]})")
     return 0
 
 
@@ -192,11 +184,12 @@ def load(path: str) -> tuple[dict[str, Any], bytes]:
     except (OSError, ValueError) as exc:
         raise ReceiptError(f"review receipt {path} is not readable JSON ({exc})") from exc
     if not isinstance(data, dict) or data.get("schema") != SCHEMA:
-        raise ReceiptError(f"review receipt {path} is not a {SCHEMA} record")
-    for key in ("git_dir", "base_ref", "head_sha", "patch_id", "verdict", "reviewer",
-                "independence"):
+        raise ReceiptError(f"review receipt {path} is not a {SCHEMA} record; write it again")
+    for key in ("base_ref", "head_sha", "change_id", "verdict", "reviewer", "independence"):
         if not isinstance(data.get(key), str) or not data[key]:
             raise ReceiptError(f"review receipt {path} has no '{key}'")
+    if not isinstance(data.get("file_images"), dict):
+        raise ReceiptError(f"review receipt {path} has no 'file_images'")
     return data, raw
 
 
@@ -207,24 +200,17 @@ def own_review(writer: dict[str, str], author: set[str]) -> bool:
     return bool(ids) and bool(author) and ids <= author
 
 
-def check(path: str, head: str, base: str | None = None,
+def check(path: str, repo: str, head: str, base: str | None = None,
           author: set[str] | None = None) -> tuple[bool, list[str]]:
     """(passes, lines): the lines say why, one fact each.
 
-    `base` is the range's base (the merge gate passes the PR's merge-base);
-    None means the receipt's own base_ref. `author` is the set of ids of the
-    session that wrote the change (the merge gate: the merging session's, or
-    the ones `--author` names); None skips the self-review check, for a
-    reviewer validating its own receipt. Raises ReceiptError for an unreadable
-    receipt.
+    `base` is the range's base (a merge gate passes the PR's merge-base); None
+    means the receipt's own base_ref. `author` is the set of ids of the session
+    that wrote the change; None skips the self-review check, for a reviewer
+    validating its own receipt. Raises ReceiptError for unreadable input.
     """
 
     data, _ = load(path)
-    return _check(data, head, base, author)
-
-
-def _check(data: dict[str, Any], head: str, base: str | None,
-           author: set[str] | None) -> tuple[bool, list[str]]:
     reasons: list[str] = []
     if data["verdict"] not in PASSING:
         reasons.append(f"review verdict is {data['verdict']}, not a pass")
@@ -235,8 +221,7 @@ def _check(data: dict[str, Any], head: str, base: str | None,
         reasons.append("the receipt does not say which session wrote it (written_by)")
     elif author is not None and own_review(writer, author):
         reasons.append("the author's session wrote the receipt, so it is the author's own review; "
-                       "have another session or runtime review, or merge with --no-review "
-                       "\"<reason>\"")
+                       "have another session or runtime review the change")
     if data.get("report_sha256") and Path(str(data.get("report"))).is_file():
         now = hashlib.sha256(Path(str(data["report"])).read_bytes()).hexdigest()
         if now != data["report_sha256"]:
@@ -244,61 +229,34 @@ def _check(data: dict[str, Any], head: str, base: str | None,
     if reasons:
         return False, reasons
 
-    git_dir = data["git_dir"]
-    base = base or data["base_ref"]
-    for ref in (head, base):
-        if git(git_dir, "cat-file", "-e", f"{ref}^{{commit}}").returncode != 0:
-            return False, [f"{ref} is not in {git_dir}; fetch it there, then re-run"]
-    try:
-        pid, full_head = patch_id(git_dir, base, head)
-    except ReceiptError as exc:
-        return False, [f"cannot compute the patch-id of {head[:12]}: {exc}"]
-    reviewed_images = data.get("file_images")
-    if not isinstance(reviewed_images, dict):
-        return False, ["the receipt records no file_images; write it again with this version"]
-    try:
-        now_images = file_images(git_dir, base, head)
-    except ReceiptError as exc:
-        return False, [str(exc)]
-    if now_images != reviewed_images:
-        moved = sorted(p for p in set(now_images) | set(reviewed_images)
-                       if now_images.get(p) != reviewed_images.get(p))
-        return False, [f"the changed files differ from what was reviewed ({', '.join(moved[:5])}); "
-                       "review the change again"]
-    if pid != data["patch_id"]:
-        return False, [f"the reviewed patch is not this change: patch-id {data['patch_id'][:12]} "
-                       f"(reviewed at {data['head_sha'][:12]}) vs {pid[:12]} for "
-                       f"{base[:12]}..{full_head[:12]}; review the change again, or fetch a "
-                       "stale base"]
+    git_dir = common_dir(repo)
+    head_sha = resolve(repo, head)
+    base_sha = resolve(repo, base or data["base_ref"])
+    now_images = file_images(git_dir, base_sha, head_sha)
+    reviewed = data["file_images"]
+    if now_images != reviewed:
+        moved = sorted(p for p in set(now_images) | set(reviewed)
+                       if now_images.get(p) != reviewed.get(p))
+        return False, [f"the change is not the one reviewed at {data['head_sha'][:12]}: "
+                       f"{', '.join(moved[:5])}{' ...' if len(moved) > 5 else ''} differ; "
+                       "review the change again, or fetch a stale base"]
     label = f"{data['verdict']} by {data['reviewer']} ({data['independence']})"
-    where = ("at this exact head" if data["head_sha"] == full_head
-             else f"at {data['head_sha'][:12]}; same patch-id now at {full_head[:12]}")
-    return True, [f"{label}, patch-id {pid[:12]} {where}"]
+    where = ("at this exact head" if data["head_sha"] == head_sha
+             else f"at {data['head_sha'][:12]}; same change now at {head_sha[:12]}")
+    return True, [f"{label}, change {data['change_id'][:12]} {where}"]
 
 
 def summary(path: str) -> str:
-    """Public proof only; bind the original private receipt without exporting its metadata."""
-
-    return _summary(*load(path))
-
-
-def _summary(data: dict[str, Any], raw: bytes) -> str:
-    for key in ("head_sha", "patch_id"):
-        if len(data[key]) != 40 or any(c not in "0123456789abcdef" for c in data[key]):
-            raise ReceiptError(f"cannot publish noncanonical {key}: "
-                               "expected a full lowercase SHA-1 fingerprint")
-    digest = hashlib.sha256(raw).hexdigest()
-    return (f"Review: {data['verdict']}, patch-id {data['patch_id']}, "
-            f"reviewed at {data['head_sha']}, receipt-sha256 {digest}")
-
-
-def check_with_summary(path: str, head: str, base: str,
-                       author: set[str]) -> tuple[bool, list[str], str]:
-    """Validate and summarize the same receipt snapshot for the merge gate."""
+    """One line of public proof for a PR body, without exporting the receipt's metadata."""
 
     data, raw = load(path)
-    ok, lines = _check(data, head, base, author)
-    return ok, lines, _summary(data, raw) if ok else ""
+    if len(data["head_sha"]) not in (40, 64) or not set(data["head_sha"]) <= HEX:
+        raise ReceiptError("cannot publish a noncanonical head_sha: expected a full lowercase SHA")
+    if len(data["change_id"]) != 64 or not set(data["change_id"]) <= HEX:
+        raise ReceiptError("cannot publish a noncanonical change_id: expected SHA-256 hex")
+    digest = hashlib.sha256(raw).hexdigest()
+    return (f"Review: {data['verdict']}, change {data['change_id']}, "
+            f"reviewed at {data['head_sha']}, receipt-sha256 {digest}")
 
 
 def main(argv: list[str]) -> int:
@@ -317,14 +275,24 @@ def main(argv: list[str]) -> int:
     c.add_argument("receipt")
     c.add_argument("--head", required=True)
     c.add_argument("--base")
-    c.add_argument("--as-merger", action="store_true",
-                   help="also refuse a receipt this session wrote (the merge gate does this)")
+    c.add_argument("--repo", default=".")
+    who = c.add_mutually_exclusive_group()
+    who.add_argument("--as-merger", action="store_true",
+                     help="refuse a receipt this session wrote (the merging session is the author)")
+    who.add_argument("--author", action="append", metavar="SESSION_ID",
+                     help="refuse a receipt written by this session id (repeatable)")
+    s = sub.add_parser("summary")
+    s.add_argument("receipt")
     args = parser.parse_args(argv)
     try:
         if args.cmd == "write":
             return write(args)
-        mine = {v for v in identity().values() if v}
-        ok, lines = check(args.receipt, args.head, args.base, mine if args.as_merger else None)
+        if args.cmd == "summary":
+            print(summary(args.receipt))
+            return 0
+        author = ({v for v in identity().values() if v} if args.as_merger
+                  else set(args.author) if args.author else None)
+        ok, lines = check(args.receipt, args.repo, args.head, args.base, author)
     except ReceiptError as exc:
         print(f"review-receipt: {exc}", file=sys.stderr)
         return 2
