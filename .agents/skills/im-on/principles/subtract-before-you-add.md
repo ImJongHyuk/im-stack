@@ -1,7 +1,7 @@
 # subtract-before-you-add
 
 Trigger: before adding a layer, flag, wrapper, option or rule.
-Enforced by: judgment; `harness/AGENTS.md` lifecycle (finished arcs move to an archive, no compatibility stubs).
+Enforced by: judgment.
 
 Remove dead weight first, then build on the simpler base; the smallest
 change that solves the problem wins.

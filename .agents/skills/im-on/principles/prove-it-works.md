@@ -1,7 +1,7 @@
 # prove-it-works
 
 Trigger: before saying anything is done, passes or works.
-Enforced by: `scripts/verify.sh` receipts and `scripts/check-workbench.sh --receipt` (root § Verification).
+Enforced by: the `verify` skill (the real gate at this head, `DEGRADED:` for anything skipped) and `review-receipt.py check`.
 
 Check the real artifact, not a proxy. The real artifact is the gate's
 receipt at this exact head, the live value read back (compared by key and

@@ -89,7 +89,7 @@ class FreshCloneTests(unittest.TestCase):
             self.assertTrue((self.home / ".local" / "bin" / tool).is_symlink(), tool)
 
         # Every gate is called by bare name, the way the skills tell an agent to.
-        self.ok("im-stack", "check", "--root", self.clone, "--public-guard")
+        self.ok("im-stack", "check", "--root", self.clone, "--public-guard", "--self-contained")
         repo = self.make_repo()
         self.ok("im-stack", "resolve", "--cwd", repo)
 

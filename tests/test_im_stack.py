@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -8,13 +9,14 @@ ROOT = Path(__file__).resolve().parent.parent
 CLI = str(ROOT / "bin" / "im-stack")
 
 
-def run_cli(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run([CLI, *args], capture_output=True, text=True)
+def run_cli(*args: str, home: str | None = None) -> subprocess.CompletedProcess:
+    env = {**os.environ, "HOME": home} if home else None
+    return subprocess.run([CLI, *args], capture_output=True, text=True, env=env)
 
 
 class ImStackTests(unittest.TestCase):
     def test_kernel_check_passes_public_guard(self):
-        r = run_cli("check", "--root", str(ROOT), "--public-guard")
+        r = run_cli("check", "--root", str(ROOT), "--public-guard", "--self-contained")
         self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_public_guard_catches_leak_by_mutation(self):
@@ -87,6 +89,47 @@ class ImStackTests(unittest.TestCase):
             self.assertIn("invalid TOML", r.stderr)
             self.assertIn("broken.toml", r.stderr)
             self.assertNotIn("Traceback", r.stderr)
+
+    def test_check_flags_dangling_references_by_mutation(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            skill = root / ".agents" / "skills" / "demo"
+            skill.mkdir(parents=True)
+            (root / "README.md").write_text("# Readme\n\n## Install\n", encoding="utf-8")
+            body = ("---\nname: demo\ndescription: demo\n---\n"
+                    "Run `scripts/gate.sh`, then `helper.py`. See `README.md § {sec}`,\n"
+                    "the `{pb}` playbook and `/{cmd}`.\n")
+            (skill / "SKILL.md").write_text(body.format(sec="Usage", pb="ghost", cmd="nope"), encoding="utf-8")
+            # Opt-in: a domain pack's skills may name files in the repos they serve.
+            self.assertEqual(run_cli("check", "--root", td, home=td).returncode, 0)
+            r = run_cli("check", "--root", td, "--self-contained", home=td)
+            self.assertNotEqual(r.returncode, 0)
+            for needle in ("`scripts/gate.sh`", "`helper.py`", "README.md § Usage", "`ghost` playbook", "`/nope`"):
+                self.assertIn(needle, r.stderr)
+            (root / "scripts").mkdir()
+            (root / "scripts" / "gate.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+            (root / "gates").mkdir()
+            helper = root / "gates" / "helper.py"
+            helper.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            helper.chmod(0o755)
+            (skill / "playbooks").mkdir()
+            (skill / "playbooks" / "ghost.md").write_text("# ghost\n", encoding="utf-8")
+            (skill / "SKILL.md").write_text(body.format(sec="Install", pb="ghost", cmd="demo"), encoding="utf-8")
+            r = run_cli("check", "--root", td, "--self-contained", home=td)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_check_flags_gate_without_shebang_by_mutation(self):
+        with tempfile.TemporaryDirectory() as td:
+            tool = Path(td) / "gates" / "tool.py"
+            tool.parent.mkdir()
+            tool.write_text("print('hi')\n", encoding="utf-8")
+            tool.chmod(0o644)
+            r = run_cli("check", "--root", td, "--self-contained", home=td)
+            self.assertIn("no shebang", r.stderr)
+            self.assertIn("not executable", r.stderr)
+            tool.write_text("#!/usr/bin/env python3\nprint('hi')\n", encoding="utf-8")
+            tool.chmod(0o755)
+            self.assertEqual(run_cli("check", "--root", td, "--self-contained", home=td).returncode, 0)
 
     def test_sync_prunes_stale_and_preserves_unmanaged(self):
         with tempfile.TemporaryDirectory() as td:

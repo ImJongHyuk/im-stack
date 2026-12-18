@@ -1,7 +1,7 @@
 # guard-the-context-window
 
 Trigger: bulk reading, long output, a long run, a fan-out plan.
-Enforced by: judgment; root § Throughput item 6 (bounded continuation).
+Enforced by: judgment; the `delegate` skill (bounded workers, structured readback).
 
 Context is the scarcest resource a long run has.
 

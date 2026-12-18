@@ -25,6 +25,8 @@ Tests: `uv run --no-project --python 3.13 python -m unittest discover -s tests -
 ```bash
 im-stack sync                  # validate and symlink layered skills into ~/.claude/skills and ~/.agents/skills
 im-stack resolve [--cwd DIR]   # resolve active repo adapter (verify gate, branch, push policy)
-im-stack check [--public-guard] # validate agentskills.io compliance and public-safety boundary
+im-stack check [--public-guard] [--self-contained]
+                               # validate skills, adapters and gate scripts; --public-guard: forbidden terms;
+                               # --self-contained: every file/script/playbook/skill/§ the docs name exists here
 im-stack audit [--days 60]     # generate anonymized telemetry digest (max 2 proposals)
 ```

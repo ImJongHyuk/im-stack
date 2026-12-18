@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Append one row to a decision log (TSV), the trail /im-on keeps for long,
-# unattended, multi-phase or measured work (SKILL.md § Decision trail).
+# Append one row to a decision log (TSV), the trail the `reflect` playbook and
+# long, unattended, multi-phase or measured work keep.
 #
-#   scripts/decision-log.sh <logfile> <phase> <decision> <why> <evidence> <result>
+#   decision-log.sh <logfile> <phase> <decision> <why> <evidence> <result>
 #
 # Columns: ts (UTC, stamped here), phase, decision, why, evidence, result. The
 # header is written on first use. Append-only: a wrong row is superseded by a
