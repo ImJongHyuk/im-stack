@@ -1,0 +1,5 @@
+{
+  "name": "im-stack",
+  "owner": { "name": "im-stack" },
+  "plugins": [{ "name": "im-stack", "source": "./", "description": "How to work with coding agents: judgement, asking, reporting, continuing" }]
+}

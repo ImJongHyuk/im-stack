@@ -1,0 +1,5 @@
+{
+  "name": "im-stack",
+  "description": "How to work with coding agents: judgement, asking, reporting, continuing",
+  "skills": ["./.agents/skills/"]
+}

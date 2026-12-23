@@ -1,0 +1,1166 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.13"
+# dependencies = []
+# ///
+"""im-stack: portable agent-agnostic skill sync, repo adapter resolver, validator, and skill-use counter.
+
+Run it directly (uv fetches Python 3.13 if the machine has none) or with
+`uv run --script bin/im-stack ...`. Standard library only.
+"""
+import sys
+
+if sys.version_info < (3, 13):
+    sys.exit(
+        f"im-stack needs Python >= 3.13 (got {sys.version.split()[0]}); "
+        "run it directly so uv picks the interpreter, or `uv run --script bin/im-stack ...`"
+    )
+
+import argparse
+import datetime as dt
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import stat
+import subprocess
+import time
+import tomllib
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote
+
+# Standard per-user locations (XDG), so no default assumes anyone's directory layout.
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "im-stack"
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "im-stack"
+KERNEL_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_CONFIG = CONFIG_DIR / "layers.toml"
+DEFAULT_STATE = STATE_DIR / "managed-links.json"
+BIN_DIR = Path.home() / ".local" / "bin"
+DEFAULT_TARGETS = [
+    Path.home() / ".claude" / "skills",
+    Path.home() / ".agents" / "skills",
+]
+
+# Each tool's own folder, and the instruction file in it that the tool reads in every session.
+DEFAULT_ALWAYS_TARGETS = {
+    Path.home() / ".claude": "rules/im-stack.md",
+    Path.home() / ".codex": "AGENTS.md",
+    Path.home() / ".config" / "opencode": "AGENTS.md",
+    Path.home() / ".gemini": "GEMINI.md",
+}
+
+# `check --public-guard`: addresses inside a private network are recognizable by themselves. Names (a company,
+# a customer, a host) are not, and a list of them in a public file would give them away, so each layer
+# keeps its own in private-terms.txt, one per line. Tokens are left to GitHub's push protection.
+PRIVATE_ADDRESS = r"\b(?:10(?:\.\d{1,3}){3}|192\.168\.\d|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d)"
+PRIVATE_TERMS = "private-terms.txt"
+
+
+def load_toml(path: Path) -> dict[str, Any]:
+    """Parse a config/adapter file; a syntax error names the file and stops the command."""
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as exc:
+        sys.exit(f"im-stack: invalid TOML in {path}: {exc}")
+
+
+def parse_skill_frontmatter(skill_md: Path) -> tuple[dict[str, str], int]:
+    text = skill_md.read_text(encoding="utf-8", errors="replace")
+    lines = text.splitlines()
+    meta: dict[str, str] = {}
+    if not lines or lines[0].strip() != "---":
+        return meta, len(lines)
+    end = -1
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end = idx
+            break
+    if end == -1:
+        return meta, len(lines)
+    fm = lines[1:end]
+    cur_key = None
+    in_meta = False
+    for raw in fm:
+        if not raw.strip() or raw.strip().startswith("#"):
+            continue
+        if not raw.startswith(" ") and ":" in raw:
+            k, v = raw.split(":", 1)
+            k = k.strip()
+            v = v.strip()
+            in_meta = (k == "metadata")
+            cur_key = k
+            if v not in ("", ">", "|"):
+                meta[k] = v.strip('"').strip("'")
+            elif not in_meta:
+                meta[k] = ""
+        elif in_meta and raw.startswith("  ") and ":" in raw:
+            k, v = raw.strip().split(":", 1)
+            meta[f"metadata.{k.strip()}"] = v.strip().strip('"').strip("'")
+        elif cur_key and raw.startswith("  ") and not in_meta:
+            meta[cur_key] = (meta.get(cur_key, "") + " " + raw.strip()).strip()
+    return meta, len(lines)
+
+
+# metadata.tier is optional; only `audit` shows it, beside a skill's count (core and
+# critical-rare stay however rarely they are opened). A missing tier means DEFAULT_TIER;
+# a typo must not pass for one, so present-but-unknown values are flagged.
+TIER_VALUES = ("core", "domain", "critical-rare")
+DEFAULT_TIER = "domain"
+
+
+def tier_error(skill_md: Path, meta: dict[str, str]) -> str | None:
+    tier = meta.get("metadata.tier")
+    if tier is None or tier in TIER_VALUES:
+        return None
+    return f"{skill_md}: metadata.tier '{tier}' not in {'|'.join(TIER_VALUES)}"
+
+
+def validate_skill_dir(skill_dir: Path) -> list[str]:
+    errs: list[str] = []
+    skill_md = skill_dir / "SKILL.md"
+    if not skill_md.is_file():
+        return [f"{skill_dir}: missing SKILL.md"]
+    meta, nlines = parse_skill_frontmatter(skill_md)
+    name = meta.get("name", "")
+    desc = meta.get("description", "")
+    if not name:
+        errs.append(f"{skill_md}: missing frontmatter 'name'")
+    elif name != skill_dir.name:
+        errs.append(f"{skill_md}: frontmatter name '{name}' != directory '{skill_dir.name}'")
+    if not desc:
+        errs.append(f"{skill_md}: missing frontmatter 'description'")
+    if nlines > 500:
+        errs.append(f"{skill_md}: {nlines} lines exceeds 500-line progressive disclosure budget")
+    for _, target in relative_links(skill_md.read_text(encoding="utf-8", errors="replace")):
+        if not (skill_dir / target).exists():
+            errs.append(f"{skill_md}: broken relative link '{target}'")
+    return errs
+
+
+def relative_links(text: str) -> list[tuple[int, str]]:
+    """Where a document links to a file in the same repository, and to which. Brackets in code are code."""
+    prose = SPAN_RE.sub(lambda m: " " * len(m.group(0)), FENCE_RE.sub(lambda m: " " * len(m.group(0)), text))
+    links = [(m.start(), unquote((m.group(1) or m.group(2)).split("#")[0])) for m in LINK_RE.finditer(prose)]
+    return [(pos, target) for pos, target in links if target and not re.match(r"/|[a-z][a-z0-9+.-]*:", target, re.I)]
+
+
+# What im-stack reads in a layer. A folder with none of it is a wrong path or a disk that is not there.
+LAYER_PARTS = (".agents/skills", "adapters", "always.md", PRIVATE_TERMS, "bin/im-stack")
+
+
+def load_layers(config_path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """The layers and the [sync] table. A config that cannot be meant as written stops the command."""
+
+    def stop(why: str) -> None:
+        sys.exit(f"im-stack: {config_path}: {why}; nothing was done")
+
+    if not config_path.is_file() and config_path != DEFAULT_CONFIG:
+        stop("there is no such file")
+    cfg = load_toml(config_path) if config_path.is_file() else {}
+    layers, sync = cfg.get("layer") or [{"name": "im-stack", "path": str(KERNEL_ROOT)}], cfg.get("sync", {})
+    if not isinstance(layers, list):
+        stop("a layer starts with [[layer]], in double brackets")
+    for number, layer in enumerate(layers, 1):
+        path = layer.get("path", "")
+        if not path or not any(os.path.exists(os.path.expanduser(os.path.join(path, part))) for part in LAYER_PARTS):
+            stop(f"layer {layer.get('name', number)}: "
+                 + (f"{path} has none of {', '.join(LAYER_PARTS)}" if path else "it has no path"))
+    for table, keys in ((sync, ("targets", "always_targets")), *((layer, ("skills", "exclude_skills")) for layer in layers)):
+        for key in keys:
+            if not isinstance(table.get(key, []), list):
+                stop(f"{key} must be a list")
+    return layers, sync
+
+
+def discover_skills(layers: list[dict[str, Any]]) -> dict[str, tuple[str, Path, dict[str, str]]]:
+    resolved: dict[str, tuple[str, Path, dict[str, str]]] = {}
+    for layer in layers:
+        lpath = Path(os.path.expanduser(layer["path"]))
+        skills_dir = lpath / ".agents" / "skills"
+        if not skills_dir.is_dir():
+            continue
+        only = layer.get("skills")
+        exclude = layer.get("exclude_skills", [])
+        found = [c for c in sorted(skills_dir.iterdir()) if (c / "SKILL.md").is_file()]
+        for name in sorted({*(only or []), *exclude} - {c.name for c in found}):
+            print(f"WARN: layers.toml names the skill '{name}', which layer {layer.get('name', lpath.name)} does not have",
+                  file=sys.stderr)
+        for child in found:
+            name = child.name
+            if name in exclude or (only is not None and name not in only):
+                continue
+            meta, _ = parse_skill_frontmatter(child / "SKILL.md")
+            resolved[name] = (layer.get("name", lpath.name), child.resolve(), meta)
+    return resolved
+
+
+def always_text(layers: list[dict[str, Any]]) -> str:
+    """Each layer's always.md, joined in layer order; empty when no layer has one."""
+    sources = [Path(os.path.expanduser(layer["path"])) / "always.md" for layer in layers]
+    sources = [src for src in sources if src.is_file()]
+    if not sources:
+        return ""
+    text = "\n\n".join(src.read_text(encoding="utf-8").strip() for src in sources)
+    text += "\n\n---\nSources: " + ", ".join(f"`{src}`" for src in sources)
+    return text + ". Edit those, not this file, then run `im-stack sync`.\n"
+
+
+def write_whole(path: Path, text: str) -> None:
+    """Replace `path` in one step: a session that starts meanwhile never reads half a file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+def read_state(state_path: Path) -> tuple[dict[str, str], str]:
+    """Every link im-stack made -> where it pointed it, and the hash of the joined always-on text it wrote."""
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        if "links" in state:
+            return dict(state["links"].items()), state["always"]
+        # Before 2026-12-23 only the skills' names were written down. A link in one of im-stack's places counts as
+        # its own if it leads to the same name in a folder im-stack links from, or to the joined text.
+        links = [Path(target) / name for target, names in state.items() for name in names]
+        links += [BIN_DIR / tool.name for tool in (KERNEL_ROOT / "bin").iterdir()]
+        links += [home / name for home, name in DEFAULT_ALWAYS_TARGETS.items()]
+        return {str(link): os.readlink(link) for link in links if link.is_symlink() and os.readlink(link).endswith(
+            (str(state_path.with_name("always.md")),
+             *(f"/{folder}/{link.name}" for folder in (".agents/skills", "bin", "gates"))))}, ""
+    except FileNotFoundError:
+        return {}, ""
+    except (OSError, ValueError, AttributeError, KeyError, TypeError) as exc:
+        sys.exit(f"im-stack: cannot read {state_path} ({exc!r}); nothing was done. If you delete that file, the next sync "
+                 "starts a new record, and earlier links that are no longer wanted stay")
+
+
+def digest(text: bytes) -> str:
+    return hashlib.sha256(text).hexdigest()
+
+
+def keep_edited(joined: Path, written: str, text: str, dry_run: bool) -> None:
+    """Every tool's instruction file links to `joined`, so an agent may write into it; sync must not lose that."""
+    if joined.is_file() and digest(joined.read_bytes()) not in (written, digest(text.encode("utf-8"))):
+        kept = joined.with_name(f"always-edited-{dt.datetime.now(dt.timezone.utc):%Y%m%dT%H%M%SZ}.md")
+        if not dry_run:
+            shutil.copyfile(joined, kept)
+        print(f"WARN: {joined} may hold text that is in no layer; a copy {'would go' if dry_run else 'is'} in {kept}. "
+              "Move what should stay to a layer's always.md", file=sys.stderr)
+
+
+def apply_links(wanted: dict[Path, Path], made: dict[str, str], dry_run: bool) -> tuple[dict[str, str], bool]:
+    """Remove earlier links that are no longer wanted and make the wanted ones, touching only links im-stack made.
+    Returns the links that are im-stack's now, and whether every one could be changed."""
+    say = "[dry-run] " if dry_run else ""
+    links: dict[str, str] = {}
+    done = True
+    # Those no longer wanted come first: a target folder may be a link to another one, and then both name one link.
+    for link in sorted(dict.fromkeys([*map(Path, made), *wanted]), key=wanted.__contains__):
+        dest = wanted.get(link)
+        try:
+            ours = link.is_symlink() and os.readlink(link) == made.get(str(link))
+            if dest is None:
+                if ours:
+                    print(f"{say}rm {link}")
+                    if not dry_run:
+                        link.unlink()
+                continue
+            if not (link.is_symlink() and link.resolve() == dest.resolve()):
+                if not ours and (link.is_symlink() or link.exists()):
+                    print(f"WARN: kept {link}, because nothing says that im-stack made it. Delete it if {dest} should be "
+                          "linked there", file=sys.stderr)
+                    continue
+                print(f"{say}ln -s {dest} {link}")
+                if not dry_run:
+                    link.parent.mkdir(parents=True, exist_ok=True)
+                    link.unlink(missing_ok=True)
+                    link.symlink_to(dest)
+            if not dry_run and (ours or os.readlink(link) == str(dest)):  # else it is the person's, and leads there too
+                links[str(link)] = os.readlink(link)
+        except OSError as exc:  # one folder that cannot be written must not keep the others from their links
+            print(f"ERROR: {link}: {exc.strerror}", file=sys.stderr)
+            done = False
+            if str(link) in made:
+                links[str(link)] = made[str(link)]
+    return links, done
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    state_path, joined = DEFAULT_STATE, DEFAULT_STATE.with_name("always.md")
+    made, written = read_state(state_path)
+    wanted: dict[Path, Path] = {}
+    skills: dict[str, tuple[str, Path, dict[str, str]]] = {}
+    text = ""
+    if args.remove:  # reads no config, so a broken one cannot keep im-stack installed
+        if not written:
+            sys.exit(f"im-stack: {state_path} does not say what im-stack linked; nothing was done. "
+                     "Run `im-stack sync` once, then `im-stack sync --remove`")
+    else:
+        layers, sync = load_layers(Path(os.path.expanduser(args.config)))
+        targets = [Path(os.path.expanduser(target)) for target in sync.get("targets", DEFAULT_TARGETS)]
+        skills, text = discover_skills(layers), always_text(layers)
+        for _, path, meta in skills.values():  # named, not refused: one layer's slip must not cost the other skills
+            for wrong in [*validate_skill_dir(path), tier_error(path / "SKILL.md", meta)]:
+                if wrong:
+                    print(f"WARN: {wrong}", file=sys.stderr)
+        wanted = {target / name: src for target in targets for name, (_, src, _) in skills.items()}
+        # From the im-stack the layers name, so running a worktree's copy does not install that copy.
+        kernel = next((p for p in (Path(os.path.expanduser(layer["path"])) for layer in layers)
+                       if (p / "bin" / "im-stack").is_file()), KERNEL_ROOT)
+        wanted |= {BIN_DIR / tool.name: tool.resolve() for tool in sorted((kernel / "bin").iterdir())
+                   if tool.is_file() and os.access(tool, os.X_OK)}
+        if text:  # by default for the tools that get the skills, and for the others this machine has
+            wanted |= dict.fromkeys(
+                [Path(os.path.expanduser(target)) for target in sync["always_targets"]] if "always_targets" in sync
+                else [home / name for home, name in DEFAULT_ALWAYS_TARGETS.items()
+                      if home.is_dir() or any(target.is_relative_to(home) for target in targets)], joined)
+    keep_edited(joined, written, text, args.dry_run)
+    if text and not args.dry_run:
+        write_whole(joined, text)
+    links, done = apply_links(wanted, made, args.dry_run)
+    if not args.dry_run:
+        if not text:
+            joined.unlink(missing_ok=True)
+        if links or not args.remove:
+            write_whole(state_path, json.dumps({"always": digest(text.encode("utf-8")), "links": links}, indent=2) + "\n")
+        else:
+            state_path.unlink()
+    if not args.remove:
+        if text:
+            print(f"Every session reads {len(text.splitlines())} lines ({joined})")
+        print(f"{len(skills)} skills for {len(targets)} folder(s):")
+        for name, (layer, _, meta) in sorted(skills.items()):
+            print(f"  - {name:28s} [{layer}] (tier={meta.get('metadata.tier', DEFAULT_TIER)})")
+    return 0 if done else 1
+
+
+def git_info(cwd: Path) -> tuple[str, str]:
+    try:
+        top = subprocess.check_output(
+            ["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
+            stderr=subprocess.DEVNULL, text=True
+        ).strip()
+    except Exception:
+        top = str(cwd.resolve())
+    try:
+        remote = subprocess.check_output(
+            ["git", "-C", top, "remote", "get-url", "origin"],
+            stderr=subprocess.DEVNULL, text=True
+        ).strip()
+    except Exception:
+        remote = ""
+    # An https address can carry a token (https://user:token@host/...); it must not reach a transcript.
+    return top, re.sub(r"^(https?://)[^/@]*@", r"\1", remote)
+
+
+def read_adapter(path: Path) -> tuple[dict[str, Any], list[str]]:
+    """An adapter file and what is wrong with it."""
+    ad = load_toml(path)
+    match = ad.get("match", {})
+    errors = [f"{path}: [{table}] is missing" for table in ("adapter", "match") if table not in ad]
+    if "match" in ad and not {"remote_regex", "path_regex"} & set(match):
+        errors.append(f"{path}: [match] needs remote_regex or path_regex, so this adapter can never match")
+    for key in ("remote_regex", "path_regex"):
+        try:
+            re.compile(match.get(key, ""))
+        except re.error as exc:
+            errors.append(f"{path}: {key} is not a regular expression: {exc}")
+    errors += [f"{path}: {key} must be a list" for key in ("verify", "domain_skills")
+               if not isinstance(ad.get("adapter", {}).get(key, []), list)]
+    return ad, errors
+
+
+def cmd_resolve(args: argparse.Namespace) -> int:
+    cwd = Path(os.path.expanduser(args.cwd)).resolve()
+    config_path = Path(os.path.expanduser(args.config))
+    layers, _ = load_layers(config_path)
+    repo_root, remote = git_info(cwd)
+
+    matched: dict[str, Any] | None = None
+    matched_layer = ""
+    files: list[str] = []
+    for layer in layers:
+        lpath = Path(os.path.expanduser(layer["path"]))
+        adir = lpath / "adapters"
+        if not adir.is_dir():
+            continue
+        for afile in sorted(adir.glob("*.toml")):
+            ad, wrong = read_adapter(afile)
+            if wrong:
+                sys.exit("im-stack: " + "\n".join(wrong))
+            match = ad["match"]
+            rem_pat = match.get("remote_regex", "")
+            path_pat = match.get("path_regex", "")
+            ok = False
+            if rem_pat and remote and re.search(rem_pat, remote):
+                ok = True
+            if path_pat and re.search(path_pat, repo_root):
+                ok = True
+            if ok:
+                matched = ad
+                matched_layer = layer.get("name", lpath.name)
+                files.append(str(afile))
+
+    result = {
+        "cwd": str(cwd),
+        "repo_root": repo_root,
+        "remote": remote or None,
+        "layer": matched_layer or None,
+        "adapter": matched.get("adapter", {}) if matched else None,
+        "matched": files,
+    }
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        if not matched:
+            print(f"No adapter matched for {repo_root} (remote={remote or 'none'})")
+            return 0
+        a = matched.get("adapter", {})
+        print(f"adapter     : {a.get('name', '?')} (layer: {matched_layer})")
+        print(f"repo_root   : {repo_root}")
+        if len(files) > 1:
+            print(f"note        : {len(files)} adapters match and the last one applies: {', '.join(files)}")
+        print(f"branch      : {a.get('default_branch', '(not set)')}")
+        print(f"push_policy : {a.get('push_policy', '(not set)')}")
+        print(f"worktree    : {a.get('worktree_root', '(not set)')}")
+        print(f"verify      : {', '.join(a.get('verify', [])) or '(repo default)'}")
+        if a.get("domain_skills"):
+            print(f"skills      : {', '.join(a.get('domain_skills', []))}")
+        if a.get("notes"):
+            print(f"notes       : {a.get('notes')}")
+    return 0
+
+
+# `check --self-contained`: a clone must be complete. What the skills, playbooks
+# and scripts tell an agent to run or read has to exist in the repository
+# itself (or, for a skill name, in a configured layer). Opt-in, because a
+# domain pack's skills legitimately name files in the repositories they serve.
+REF_EXTS = (".sh", ".py", ".md", ".toml", ".tsv", ".json", ".yml", ".yaml", ".txt")
+REF_SKIP_CHARS = set("<>*{}$~|@")
+FENCE_RE = re.compile(r"^[ \t]*```[^\n]*\n(.*?)^[ \t]*```", re.M | re.S)
+SPAN_RE = re.compile(r"`([^`\n]+)`")
+LINK_RE = re.compile(r"\]\((?:<([^>\n]+)>|([^)\s]+))")
+PATH_RE = re.compile(r"^[\w.-]+(/[\w.-]+)+/?$")
+SCRIPT_RE = re.compile(r"^[\w.-]+\.(sh|py)$")
+SECTION_RE = re.compile(r"(`[^`\n]+`|\b[\w-]*[./][\w./-]*|\broot)\s+§\s+([^.;,()`\n]+)")
+NAMED_RE = re.compile(r"`/?([\w-]+)`\s+(playbook|skill)\b")
+SLASH_RE = re.compile(r"`/([\w-]+)(?:\s+([\w-]+))?`")
+HEADING_RE = re.compile(r"^#+\s+(?:\d+\.\s+)?(.+?)\s*$", re.M)
+ADAPTED_RE = re.compile(r"\badapted from\b", re.I)
+NOTICES = "THIRD_PARTY_NOTICES.md"
+
+
+def _ref_sources(root: Path) -> list[Path]:
+    out = [root / n for n in ("README.md", "AGENTS.md", "always.md") if (root / n).is_file()]
+    for d in (".agents/skills", "bin", "gates"):
+        if (root / d).is_dir():
+            # bin/ links to the gates, which are read where they live.
+            out += sorted(p for p in (root / d).rglob("*") if p.is_file() and not p.is_symlink() and "__pycache__" not in p.parts)
+    return out
+
+
+def _resolve_ref(root: Path, src: Path, token: str) -> Path | None:
+    bases = [src.parent, root]
+    skills = root / ".agents" / "skills"
+    if skills in src.parents:
+        bases.insert(1, skills / src.relative_to(skills).parts[0])
+    for base in bases:
+        cand = base / token
+        if cand.exists():
+            return cand
+    return None
+
+
+def check_references(root: Path, layer_skills: set[str]) -> list[str]:
+    errors: list[str] = []
+    skills_dir = root / ".agents" / "skills"
+    skills = layer_skills | {p.name for p in skills_dir.iterdir() if (p / "SKILL.md").is_file()} if skills_dir.is_dir() else set(layer_skills)
+    playbooks = {pb.stem for pb in skills_dir.glob("*/playbooks/*.md")} if skills_dir.is_dir() else set()
+    tools = {p.name for d in ("bin", "gates") if (root / d).is_dir() for p in (root / d).iterdir()}
+    notices = (root / NOTICES).read_text(encoding="utf-8") if (root / NOTICES).is_file() else ""
+    for src in _ref_sources(root):
+        text = src.read_text(encoding="utf-8", errors="ignore")
+        rel = src.relative_to(root)
+
+        def err(pos: int, msg: str) -> None:
+            errors.append(f"{rel}:{text.count(chr(10), 0, pos) + 1}: {msg}")
+
+        spans = [(m.start(1), tok) for m in FENCE_RE.finditer(text) for tok in m.group(1).split()]
+        spans += [(m.start(1), tok) for m in SPAN_RE.finditer(FENCE_RE.sub(lambda f: " " * len(f.group(0)), text))
+                  for tok in m.group(1).split()]
+        for pos, tok in spans:
+            tok = tok.strip("\"'(),;:")
+            if not tok or REF_SKIP_CHARS & set(tok) or tok.startswith(("/", "-", ".", "http")) or "://" in tok:
+                continue
+            if PATH_RE.match(tok) and (tok.endswith("/") or tok.endswith(REF_EXTS)):
+                if _resolve_ref(root, src, tok) is None:
+                    err(pos, f"references `{tok}`, which is not in this repository")
+            elif SCRIPT_RE.match(tok) and tok not in tools and _resolve_ref(root, src, tok) is None:
+                err(pos, f"tells an agent to run `{tok}`, which is not in bin/ or gates/")
+        for pos, target in relative_links(text) if src.suffix == ".md" else ():
+            if not (src.parent / target).exists():
+                err(pos, f"links to {target}, which is not in this repository")
+        for m in SECTION_RE.finditer(text):
+            name, section = m.group(1).strip("`"), m.group(2).strip()
+            target = _resolve_ref(root, src, name)
+            if target is None or not target.is_file():
+                err(m.start(), f"cites `{name} § {section}`, but `{name}` is not a file in this repository")
+                continue
+            heads = [h.lower() for h in HEADING_RE.findall(target.read_text(encoding="utf-8", errors="ignore"))]
+            if not any(section.lower().startswith(h) for h in heads):
+                err(m.start(), f"cites `{name} § {section}`, but {name} has no such heading")
+        for m in NAMED_RE.finditer(text):
+            name, kind = m.groups()
+            # "`im-on` playbook" means one of that skill's playbooks.
+            is_family = (skills_dir / name / "playbooks").is_dir()
+            if (kind == "playbook" and name not in playbooks and not is_family) or (kind == "skill" and name not in skills):
+                err(m.start(), f"names the `{name}` {kind}, which does not exist")
+        if ADAPTED_RE.search(text) and str(rel) not in notices:
+            err(ADAPTED_RE.search(text).start(), f"credits another project but is not listed in {NOTICES}")
+        for m in SLASH_RE.finditer(text):
+            name, sub = m.groups()
+            if name not in skills:
+                err(m.start(), f"names `/{name}`, which is not a skill")
+            elif sub and (skills_dir / name / "playbooks").is_dir() and sub not in playbooks:
+                err(m.start(), f"names `/{name} {sub}`, but {name} has no {sub} playbook")
+    return errors
+
+
+def check_executables(root: Path) -> list[str]:
+    errors: list[str] = []
+    for d in ("bin", "gates"):
+        for p in sorted((root / d).glob("*")) if (root / d).is_dir() else []:
+            if not p.is_file():
+                continue
+            with p.open("rb") as f:
+                if f.read(2) != b"#!":
+                    errors.append(f"{p.relative_to(root)}: no shebang, so running it by name hands it to the shell")
+            if not os.access(p, os.X_OK):
+                errors.append(f"{p.relative_to(root)}: not executable")
+    return errors
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    root = Path(os.path.expanduser(args.root)).resolve()
+    errors: list[str] = []
+    skills_dir = root / ".agents" / "skills"
+    if not any((root / d).is_dir() for d in (".agents/skills", "adapters", "bin", "gates")):
+        print(f"FAIL: {root} has no .agents/skills, adapters, bin or gates folder: nothing was checked", file=sys.stderr)
+        return 2
+    if skills_dir.is_dir():
+        for child in sorted(skills_dir.iterdir()):
+            if child.is_dir():
+                errors.extend(validate_skill_dir(child))
+                if (child / "SKILL.md").is_file():
+                    meta, _ = parse_skill_frontmatter(child / "SKILL.md")
+                    terr = tier_error(child / "SKILL.md", meta)
+                    if terr:
+                        errors.append(terr)
+
+    if args.self_contained:
+        layers, _ = load_layers(DEFAULT_CONFIG)
+        errors.extend(check_references(root, set(discover_skills(layers))))
+    errors.extend(check_executables(root))
+
+    adir = root / "adapters"
+    if adir.is_dir():
+        for af in sorted(adir.glob("*.toml")):
+            errors.extend(read_adapter(af)[1])
+
+    if args.public_guard:
+        lists = [Path(os.path.expanduser(layer["path"])) / PRIVATE_TERMS for layer in load_layers(DEFAULT_CONFIG)[0]]
+        terms = [term for f in lists if f.is_file() for term in f.read_text(encoding="utf-8").split("\n") if term.strip()]
+        if not terms:
+            print(f"NOTE: no layer has a {PRIVATE_TERMS}, so only private network addresses were looked for", file=sys.stderr)
+        pat = re.compile("|".join([PRIVATE_ADDRESS, *(re.escape(term.strip()) for term in terms)]), re.I)
+        for p in root.rglob("*"):
+            rel = p.relative_to(root)
+            if not p.is_file() or {".git", "__pycache__"} & set(rel.parts):
+                continue
+            for number, line in enumerate([str(rel), *p.read_text(encoding="utf-8", errors="ignore").splitlines()]):
+                if m := pat.search(line):
+                    errors.append(f"{rel}{f':{number}' if number else ' (its name)'}: public-guard matched '{m.group(0)}'")
+
+    if errors:
+        for e in errors:
+            print(f"FAIL: {e}", file=sys.stderr)
+        return 1
+    extras = [n for n, on in (("public-guard", args.public_guard), ("self-contained", args.self_contained)) if on]
+    print(f"OK: {root} passed all checks" + (f" (with {', '.join(extras)})" if extras else ""))
+    return 0
+
+
+# A slash command as Claude Code writes it down: its name comes first, or right after the message shown for it.
+TYPED_RE = re.compile(r"\s*(?:<command-message>[^<]*</command-message>\s*)?<command-name>/?([^<\s]+)</command-name>")
+
+# (when, which skill, "agent" or "command") by an id, so that a use copied into another log counts once
+Uses = dict[str, tuple[float, str, str]]
+
+
+def claude_uses(logs: Path) -> tuple[Uses, float]:
+    """Every skill opened in Claude Code's logs, and when they begin. Subagents have logs of their own, and a
+    session under remote control has a second copy of its log."""
+    uses: Uses = {}
+    failed: set[str] = set()
+    begin = time.time()
+    for log in logs.rglob("*.jsonl"):
+        started = False
+        with log.open(encoding="utf-8", errors="replace") as lines:
+            for line in lines:
+                if started and not any(mark in line for mark in ('"Skill"', "<command-name>", '"is_error":true')):
+                    continue
+                try:
+                    entry = json.loads(line)
+                    when = dt.datetime.fromisoformat(entry["timestamp"]).timestamp()
+                except (ValueError, KeyError, TypeError):
+                    continue  # a line without a time is about the log itself, and the last one may be half written
+                begin, started = min(begin, when), True
+                message = entry.get("message")
+                content = message.get("content") if isinstance(message, dict) else None
+                blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content or []
+                for block in blocks:
+                    kind = (entry.get("type"), block.get("type"))
+                    if kind == ("assistant", "tool_use") and block.get("name") == "Skill":
+                        uses[block["id"]] = (when, str(block["input"].get("skill")), "agent")
+                    elif kind == ("user", "tool_result") and block.get("is_error"):
+                        failed.add(block["tool_use_id"])
+                    elif kind == ("user", "text") and (typed := TYPED_RE.match(block["text"])):
+                        uses[entry["uuid"]] = (when, typed[1], "command")
+    return {key: use for key, use in uses.items() if key not in failed}, begin
+
+
+def opencode_uses(db: Path) -> tuple[Uses, float]:
+    """The same from OpenCode's database."""
+    conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        begin = conn.execute("SELECT min(time_created) FROM part").fetchone()[0]
+        rows = conn.execute("SELECT id, time_created, data FROM part WHERE data LIKE '%\"tool\":\"skill\"%'").fetchall()
+    finally:
+        conn.close()
+    uses: Uses = {}
+    for key, when, data in rows:
+        part = json.loads(data)
+        if part.get("tool") == "skill" and part["state"]["status"] == "completed":
+            uses[key] = (when / 1000, str(part["state"]["input"].get("name")), "agent")
+    return uses, begin / 1000 if begin else time.time()
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    """How often each skill was opened, and since when that could have been seen."""
+    layers, sync = load_layers(Path(os.path.expanduser(args.config)))
+    skills = discover_skills(layers)
+    now = time.time()
+    asked = now - args.days * 86400
+    uses: list[tuple[float, str, str]] = []
+    begins: list[float] = []
+    notes: list[str] = []
+    for tool, path, read in (("Claude Code", args.claude_dir, claude_uses), ("OpenCode", args.opencode_db, opencode_uses)):
+        path = Path(os.path.expanduser(path))
+        if not path.exists():
+            continue
+        try:
+            found, begin = read(path)
+        except Exception as error:  # their format is not ours to rely on, so whatever goes wrong is said
+            notes.append(f"{tool}'s logs could not be read ({type(error).__name__}: {error}); its uses are missing here.")
+            continue
+        uses += found.values()
+        begins.append(begin)
+        if begin > asked:
+            notes.append(f"{tool}'s logs go back {(now - begin) / 86400:.0f} of the {args.days} days asked for.")
+    since = max(asked, min(begins, default=now))
+    if not begins:
+        notes.append("There are no logs to count from.")
+
+    def day(when: float) -> str:
+        return dt.datetime.fromtimestamp(when).strftime("%Y-%m-%d")
+
+    # A plugin's skill carries the plugin's name in front.
+    events = [(when, short if (short := name.rsplit(":", 1)[-1]) in skills else name, how)
+              for when, name, how in sorted(uses) if when >= since]
+    count = Counter((name, how) for _, name, how in events)
+    targets = [Path(os.path.expanduser(target)) for target in sync.get("targets", DEFAULT_TARGETS)]
+    rows = []
+    for name, (layer, _, meta) in skills.items():
+        linked = [os.lstat(target / name).st_mtime for target in targets if os.path.lexists(target / name)]
+        rows.append((-count[name, "agent"] - count[name, "command"], name, count[name, "agent"], count[name, "command"],
+                     day(max(since, min(linked, default=since))), layer, meta.get("metadata.tier", DEFAULT_TIER)))
+    others = Counter(name for _, name, how in events if how == "agent" and name not in skills)
+
+    lines = [f"# Skills opened from {day(since)} to {day(now)}", "", *notes, *([""] if notes else []),
+             "| skill | by the agent | as a command | counted since | layer | tier |", "|---|---|---|---|---|---|"]
+    lines += [f"| {' | '.join(map(str, row[1:]))} |" for row in sorted(rows)]
+    if others:
+        lines += ["", "Not from a layer: " + ", ".join(f"{name} {n}" for name, n in others.most_common()) + "."]
+    lines += ["", "A 0 beside a recent date means little. `core` and `critical-rare` skills stay however rarely they are opened."]
+
+    out_dir = Path(os.path.expanduser(args.out))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stamp = day(now)
+    jsonl_path, md_path = out_dir / f"telemetry-{stamp}.jsonl", out_dir / f"weekly-digest-{stamp}.md"
+    write_whole(jsonl_path, "".join(json.dumps({"ts": int(when), "skill": name, "how": how}, ensure_ascii=False) + "\n"
+                                    for when, name, how in events))
+    write_whole(md_path, "\n".join(lines) + "\n")
+    print("\n".join(lines))
+    print(f"\nWrote {md_path} and {jsonl_path}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# tidy / own: what sessions and their workers left behind.
+#
+# `own` marks a directory with the session that created it and until when it
+# is in use. `tidy` classifies every candidate with one rule table and, for
+# now, only reports: nothing is removed, moved or backed up.
+# ---------------------------------------------------------------------------
+OWNER_FILE = "im-owner.json"
+IDENTITY_VARS = ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")
+ARTIFACT_DIRS = ("target", "node_modules", ".venv", "dist", "build", ".next")
+
+
+def _git(path: Path, *args: str) -> tuple[int, str]:
+    # --no-optional-locks: a report must not refresh the index (it is read as activity).
+    proc = subprocess.run(["git", "--no-optional-locks", "-C", str(path), *args],
+                          capture_output=True, text=True, errors="replace")
+    if proc.returncode == 0:
+        return 0, proc.stdout.strip()
+    said = proc.stderr.strip().splitlines() or ["no answer"]
+    return proc.returncode, next((line for line in said if line.startswith("fatal:")), said[-1])
+
+
+def _iso(t: dt.datetime) -> str:
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def owner_file(path: Path) -> Path:
+    """In a checkout: its private git folder (never shows as a change, goes away with
+    `git worktree remove`). Elsewhere: a dot file in the folder."""
+    dot = path / ".git"
+    git_dir = path / os.fsdecode(dot.read_bytes()).removeprefix("gitdir:").strip() if os.path.isfile(dot) else dot
+    return git_dir / OWNER_FILE if os.path.isdir(git_dir) else path / f".{OWNER_FILE}"
+
+
+def owner_in_time(marker: Path) -> dict[str, Any] | None:
+    """What a marker file says, unless there is none or its time is over."""
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        return data if data["expires_at"] > _iso(dt.datetime.now(dt.timezone.utc)) else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def owned_by(owner: dict[str, Any]) -> str:
+    return (f"owned by {owner.get('session')} until {owner['expires_at'][:10]}"
+            + (f" ({owner['purpose']})" if owner.get("purpose") else ""))
+
+
+def cmd_own(args: argparse.Namespace) -> int:
+    path = Path(os.path.expanduser(args.path)).resolve()
+    if not path.is_dir():
+        print(f"im-stack own: {path} is not a directory", file=sys.stderr)
+        return 2
+    ids = {v: os.environ.get(v, "") for v in IDENTITY_VARS}
+    session = args.session or next((v for v in ids.values() if v), "")
+    if not session:
+        print("im-stack own: no session id in the environment; pass --session", file=sys.stderr)
+        return 2
+    now = dt.datetime.now(dt.timezone.utc)
+    record = {"path": str(path), "session": session, "ids": ids, "purpose": args.purpose,
+              "created_at": _iso(now), "expires_at": _iso(now + dt.timedelta(days=args.days))}
+    f = owner_file(path)
+    held = owner_in_time(f)
+    if held and held.get("session") != session:
+        print(f"im-stack own: {path} is {owned_by(held)}; nothing was changed. If that session is gone, delete {f} first",
+              file=sys.stderr)
+        return 1
+    f.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    print(f"owned: {path} by {session} until {record['expires_at']} (marker: {f})")
+    return 0
+
+
+def _tree(path: Path) -> tuple[int, float, list[Path], list[str]]:
+    """What is under `path`: its size, the newest modification time, the folders that are
+    checkouts of their own, and what this user may not read."""
+    size, newest = 0, 0.0
+    inner: list[Path] = []
+    closed: list[str] = []
+    stack = [str(path)]
+    while stack:
+        here = stack.pop()
+        try:
+            st = os.lstat(here)
+            newest = max(newest, st.st_mtime)
+            if stat.S_ISDIR(st.st_mode):
+                names = os.listdir(here)
+                stack += [os.path.join(here, name) for name in names]
+                if ".git" in names and here != str(path):
+                    inner.append(Path(here))
+            else:
+                size += st.st_size
+        except PermissionError:
+            closed.append(_home(here))
+        except OSError:
+            pass  # gone in the meantime
+    return size, newest, inner, closed
+
+
+def _human(n: int) -> str:
+    for unit in ("B", "K", "M", "G", "T"):
+        if n < 1024 or unit == "T":
+            return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"
+        n /= 1024
+    return str(n)
+
+
+def _home(p: Path | str) -> str:
+    s, h = str(p), str(Path.home())
+    return "~" + s[len(h):] if s == h or s.startswith(h + os.sep) else s
+
+
+@dataclass
+class TidyFacts:
+    path: Path
+    kind: str                      # "empty" | "git" | "dir" | "missing"
+    linked: bool = False           # a linked worktree: `git worktree remove` applies
+    held: str = ""                 # why nobody may touch it now: a marker, a running worker, a lock
+    unclear: str = ""              # why nobody can tell what is in it
+    inner: list[str] = field(default_factory=list)    # checkouts of their own inside it, submodules aside
+    idle_days: float = 0.0
+    size: int = 0
+    branch: str = ""
+    base: str = ""
+    dirty: int = 0
+    ignored: list[str] = field(default_factory=list)  # ignored paths other than build output
+    unpushed: int = 0
+    merged: bool = False
+    committed: bool = True         # the branch moved after it was created
+    upstream_gone: bool = False
+    old_artifacts: list[tuple[str, int, float]] = field(default_factory=list)
+    young_artifacts: list[tuple[str, int, float]] = field(default_factory=list)
+    note: str = ""
+
+    @property
+    def finished(self) -> bool:
+        return self.kind == "git" and self.linked and (self.merged or self.upstream_gone)
+
+
+def _artifact_list(items: list[tuple[str, int, float]]) -> str:
+    return ", ".join(f"{n} {_human(b)} ({d:.0f}d idle)" for n, b, d in items)
+
+
+# One table, first match wins. Removal is never decided while anything could be
+# lost: an owner in time, recent activity, something nobody can read, unpushed or
+# uncommitted work, or a checkout inside stops it before a removal rule is reached.
+TIDY_RULES: list[tuple[str, Any, Any]] = [
+    ("stale-record", lambda f, c: f.kind == "missing",
+     lambda f, c: f"a record points here, but the folder is gone ({f.note})"),
+    ("keep", lambda f, c: bool(f.held), lambda f, c: f.held),
+    ("keep", lambda f, c: f.idle_days < c["min_age_days"],
+     lambda f, c: f"active {f.idle_days:.1f}d ago, no owner marker: too recent to judge"),
+    ("remove", lambda f, c: f.kind == "empty", lambda f, c: "empty directory"),
+    ("backup", lambda f, c: f.kind == "git" and (f.unpushed > 0 or f.dirty > 0),
+     lambda f, c: f"{f.unpushed} unpushed commit(s), {f.dirty} uncommitted path(s) on {f.branch}: "
+                  f"back up to {c['backup_dir'] or '<backup_dir not set>'} before anything else"
+                  + (f"; there may be more ({f.unclear})" if f.unclear else "")),
+    ("review", lambda f, c: bool(f.unclear), lambda f, c: f"cannot tell what is in it ({f.unclear}): decide by hand"),
+    ("review", lambda f, c: f.finished and bool(f.inner),
+     lambda f, c: f"{f.branch} is finished, but other checkouts are inside it and would go with it: {', '.join(f.inner)}"),
+    ("remove-worktree", lambda f, c: f.finished,
+     lambda f, c: f"{f.branch} " + ((f"is merged into {f.base}" if f.committed
+                                       else f"has no commits since it was created from {f.base}")
+                                      if f.merged else "is gone from its remote")
+                  + "; clean, nothing unpushed"
+                  + (f"; ignored files go with it: {', '.join(f.ignored[:3])}"
+                     + (f" (+{len(f.ignored) - 3})" if len(f.ignored) > 3 else "") if f.ignored else "")),
+    ("reclaim", lambda f, c: f.kind == "git" and bool(f.old_artifacts),
+     lambda f, c: "rebuildable: " + _artifact_list(f.old_artifacts)),
+    ("review", lambda f, c: f.kind == "dir", lambda f, c: "not a git checkout and no owner: decide by hand"),
+    ("keep", lambda f, c: True,
+     lambda f, c: "nothing to reclaim" + (f"; artifacts still in use: {_artifact_list(f.young_artifacts)}"
+                                          if f.young_artifacts else "")),
+]
+
+
+def classify(f: TidyFacts, cfg: dict[str, Any]) -> tuple[str, str]:
+    for action, when, why in TIDY_RULES:
+        if when(f, cfg):
+            return action, why(f, cfg)
+    raise AssertionError("the last rule matches everything")
+
+
+def _base_ref(path: Path) -> str:
+    rc, head = _git(path, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD")
+    if rc == 0 and head:
+        return head
+    for cand in ("origin/main", "origin/master"):
+        if _git(path, "rev-parse", "--verify", "--quiet", cand)[0] == 0:
+            return cand
+    return ""
+
+
+def _submodules(path: Path) -> list[Path]:
+    """The checked-out submodules, nested ones included."""
+    rc, out = _git(path, "config", "-f", ".gitmodules", "--get-regexp", r"^submodule\..*\.path$")
+    found = [path / line.split(" ", 1)[1] for line in out.splitlines()] if rc == 0 else []
+    found = [sub for sub in found if os.path.exists(sub / ".git")]
+    return found + [inner for sub in found for inner in _submodules(sub)]
+
+
+def _unpushed(path: Path, *refs: str) -> tuple[int, str]:
+    """How many commits of `refs` are on no remote (git's exit code and answer)."""
+    # Where a shallow clone was cut off, the commit came from the remote even if no remote branch shows it.
+    cut = Path(_git(path, "rev-parse", "--path-format=absolute", "--git-path", "shallow")[1])
+    return _git(path, "rev-list", "--count", *refs, "--not", "--remotes",
+                *(cut.read_text(encoding="utf-8").split() if cut.is_file() else []))
+
+
+def _hidden(path: Path) -> int:
+    """Files `git status` was told to say nothing about (skip-worktree, assume-unchanged) and that are there."""
+    entries = _git(path, "ls-files", "-v", "-z")[1].split("\0")
+    return sum(1 for entry in entries if (entry[:1] == "S" or entry[:1].islower()) and os.path.lexists(path / entry[2:]))
+
+
+def tidy_facts(path: Path, cfg: dict[str, Any], orca_active: dict[str, str]) -> TidyFacts:
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        return TidyFacts(path=path, kind="missing", note="a git worktree. If it was moved, `git worktree repair` in its "
+                                                         "new place keeps it; `git worktree prune` would cut it off")
+    f = TidyFacts(path=path, kind="dir")
+    try:
+        if not any(path.iterdir()):
+            f.kind = "empty"
+    except OSError:
+        pass
+    # a marker on a folder covers what is in it
+    owner = next(filter(None, (owner_in_time(owner_file(p)) for p in (path, *path.parents))), None)
+    if owner:
+        f.held = owned_by(owner)
+    for place, dispatch in orca_active.items():
+        if path.is_relative_to(place) or Path(place).is_relative_to(path):
+            f.held = f"orca worker {dispatch} is running in {'it' if place == str(path) else _home(place)}"
+    now = time.time()
+    f.size, newest, inner, closed = _tree(path)
+    if closed:
+        f.unclear = f"no permission to read {', '.join(closed[:3])}"
+    if f.kind != "empty" and os.path.exists(path / ".git"):
+        f.kind = "git"
+        rc, dirs = _git(path, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")
+        if rc != 0:
+            f.unclear = dirs
+        else:
+            git_dir, common_dir = map(Path, dirs.splitlines())
+            f.linked = git_dir != common_dir  # a submodule also has a .git file, but is not a worktree
+            if (git_dir / "locked").is_file():
+                f.held = f.held or f"locked with `git worktree lock`: {(git_dir / 'locked').read_text().strip() or 'no reason given'}"
+            newest = max([newest, *(p.stat().st_mtime for p in (git_dir / "index", git_dir / "HEAD", git_dir / "logs" / "HEAD")
+                                    if p.is_file())])
+            rc, branch = _git(path, "symbolic-ref", "-q", "--short", "HEAD")
+            f.branch = branch if rc == 0 else "a detached HEAD"
+            subs = _submodules(path)
+            f.inner = [str(p.relative_to(path)) for p in inner if p not in subs]
+            has_commit = _git(path, "rev-parse", "--verify", "--quiet", "HEAD")[0] == 0
+            # Spelled out, because a repository's settings can hide untracked files and changed submodules.
+            answers = [_git(path, "status", "--porcelain", "--ignored=matching", "--untracked-files=normal",
+                            "--ignore-submodules=none"),
+                       _unpushed(path, "HEAD") if has_commit else (0, "0"),
+                       # a submodule's branches and stash go with the worktree; they are not in the shared repository
+                       *(_unpushed(sub, "HEAD", "--branches", "--glob=refs/stas[h]") for sub in subs)]
+            f.unclear = f.unclear or next((said for rc, said in answers if rc != 0), "")
+            status = answers[0][1].splitlines() if answers[0][0] == 0 else []
+            ignored = [l[3:].rstrip("/") for l in status if l.startswith("!!")]
+            f.dirty = len(status) - len(ignored) + sum(map(_hidden, (path, *subs)))
+            f.ignored = [name for name in ignored if name.split("/")[-1] not in ARTIFACT_DIRS]
+            f.unpushed = sum(int(count) for rc, count in answers[1:] if rc == 0)
+            f.base = _base_ref(path)
+            if f.base:
+                f.merged = _git(path, "merge-base", "--is-ancestor", "HEAD", f.base)[0] == 0
+            if rc == 0:
+                f.committed = len(_git(path, "reflog", "show", "--format=%H",
+                                       f"refs/heads/{f.branch}")[1].splitlines()) > 1
+                f.upstream_gone = _git(path, "for-each-ref", "--format=%(upstream:track)",
+                                       f"refs/heads/{f.branch}")[1] == "[gone]"
+            for name in (n for n in ARTIFACT_DIRS if n in ignored):  # what git tracks there is part of the product
+                size, touched, checkouts, _ = _tree(path / name)
+                idle = (now - touched) / 86400
+                if not checkouts:
+                    (f.old_artifacts if idle >= cfg["artifact_days"] else f.young_artifacts).append((name, size, idle))
+    f.idle_days = max(0.0, (now - newest) / 86400)
+    return f
+
+
+def orca_workers() -> tuple[dict[str, str], list[tuple[str, str]], str]:
+    """(active path -> dispatch, [(missing path, dispatch)], note) from `orca orchestration worker-list`."""
+    if not shutil.which("orca"):
+        return {}, [], ""
+    try:
+        out = subprocess.run(["orca", "orchestration", "worker-list"], capture_output=True, text=True,
+                             timeout=30, check=True).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {}, [], f"orca worker-list failed, so a worktree listed for removal may still have a running worker: {exc}"
+    active: dict[str, str] = {}
+    missing: list[tuple[str, str]] = []
+    for line in out.splitlines():
+        kv = dict(tok.split("=", 1) for tok in line.split() if "=" in tok)
+        ws = kv.get("workspace", "")
+        if "::" not in ws:
+            continue
+        path = str(Path(ws.split("::", 1)[1]).resolve())
+        dispatch = kv.get("dispatchId", "?")
+        if kv.get("liveness", "exited") != "exited":
+            active[path] = dispatch
+        elif not Path(path).exists():
+            missing.append((path, f"{dispatch}, state={kv.get('state', '?')}"))
+    return active, missing, ""
+
+
+def tidy_candidates(scan: list[Path], repo_globs: list[str]) -> list[Path]:
+    """Entries of the scan dirs plus linked worktrees of the repos. Dot entries
+    belong to tools and are skipped. A plain directory that holds checkouts
+    (`<root>/<repo>/<branch>`) is a group: its entries are the candidates, and
+    the group itself only when it is empty, so a group is never judged with
+    the worktrees inside it."""
+    seen: dict[str, Path] = {}
+
+    def add(p: Path) -> None:
+        seen.setdefault(str(p.resolve()), p.resolve())
+
+    def entries(d: Path) -> list[Path]:
+        try:
+            return [c for c in sorted(d.iterdir())
+                    if c.is_dir() and not c.is_symlink() and not c.name.startswith(".")]
+        except OSError:
+            return []
+
+    for d in scan:
+        for child in entries(d):
+            subs = [] if os.path.exists(child / ".git") else entries(child)
+            if any(os.path.exists(s / ".git") for s in subs):
+                for s in subs:
+                    add(s)
+                try:
+                    if not any(c for c in child.iterdir() if c.is_dir() or c.is_file()):
+                        add(child)
+                except OSError:
+                    pass
+            else:
+                add(child)
+    for g in repo_globs:
+        for repo in sorted(glob.glob(os.path.expanduser(g))):
+            rc, out = _git(Path(repo), "worktree", "list", "--porcelain")
+            if rc != 0:
+                continue
+            trees = [l.split(" ", 1)[1] for l in out.splitlines() if l.startswith("worktree ")]
+            for wt in trees[1:]:  # the first is the main checkout itself
+                seen.setdefault(str(Path(wt).resolve()), Path(wt).resolve())
+    return list(seen.values())
+
+
+def cmd_tidy(args: argparse.Namespace) -> int:
+    config_path = Path(os.path.expanduser(args.config))
+    tcfg = load_toml(config_path).get("tidy", {}) if config_path.is_file() else {}
+    scan = [Path(os.path.expanduser(d)) for d in (args.scan or tcfg.get("scan", []))]
+    repos = list(args.repos or tcfg.get("repos", []))
+    if not scan and not repos:
+        print("im-stack tidy: nothing to scan; set [tidy] scan/repos in layers.toml or pass --scan/--repos",
+              file=sys.stderr)
+        return 2
+    backup = tcfg.get("backup_dir", "")
+    cfg = {
+        "min_age_days": args.min_age_days if args.min_age_days is not None else float(tcfg.get("min_age_days", 1)),
+        "artifact_days": args.artifact_days if args.artifact_days is not None else float(tcfg.get("artifact_days", 14)),
+        "backup_dir": _home(Path(os.path.expanduser(backup))) if backup else "",
+    }
+    active, missing, note = orca_workers()
+    rows = []
+    for path in tidy_candidates(scan, repos):
+        try:
+            f = tidy_facts(path, cfg, active)
+        except (OSError, ValueError) as exc:  # one that cannot be judged must not cost the report on the others
+            f = TidyFacts(path=path, kind="dir", unclear=str(exc), idle_days=float("inf"))
+        action, reason = classify(f, cfg)
+        freed = (f.size if action in ("remove", "remove-worktree")
+                 else sum(b for _, b, _ in f.old_artifacts) if action == "reclaim" else 0)
+        rows.append({"action": action, "path": str(path), "size": f.size, "frees": freed, "reason": reason})
+    roots = [str(d.resolve()) for d in scan]
+    for path, dispatch in missing:
+        if not any(path.startswith(r + os.sep) for r in roots):
+            continue  # outside what this report covers
+        f = TidyFacts(path=Path(path), kind="missing", note=f"orca worker {dispatch}")
+        action, reason = classify(f, cfg)
+        rows.append({"action": action, "path": path, "size": 0, "frees": 0, "reason": reason})
+    order = ["backup", "remove-worktree", "remove", "reclaim", "stale-record", "review", "keep"]
+    rows.sort(key=lambda r: (order.index(r["action"]), r["path"]))
+    if args.json:
+        print(json.dumps({"report_only": True, "config": cfg, "note": note, "rows": rows}, indent=2))
+        return 0
+    print("im-stack tidy: report only, nothing was changed (branch state as of the last fetch)")
+    if note:
+        print(f"note: {note}")
+    for r in rows:
+        print(f"  {r['action']:<15} {_human(r['size']):>7}  {_home(r['path'])}\n  {'':<15} {'':>7}  {r['reason']}")
+    total = sum(r["frees"] for r in rows)
+    need = sum(1 for r in rows if r["action"] == "backup")
+    print(f"would free {_human(total)}; {need} path(s) need a backup first; {len(rows)} path(s) checked")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="im-stack", description="Portable agent harness kernel CLI")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_sync = sub.add_parser("sync", help="Validate and symlink layered skills into agent directories")
+    p_sync.add_argument("--config", default=str(DEFAULT_CONFIG))
+    p_sync.add_argument("--dry-run", action="store_true", help="print what would be linked and removed, and change nothing")
+    p_sync.add_argument("--remove", action="store_true", help="take out every link sync made, and nothing else")
+    p_sync.set_defaults(func=cmd_sync)
+
+    p_res = sub.add_parser("resolve", help="Resolve active repo adapter")
+    p_res.add_argument("--cwd", default=".")
+    p_res.add_argument("--config", default=str(DEFAULT_CONFIG))
+    p_res.add_argument("--json", action="store_true")
+    p_res.set_defaults(func=cmd_resolve)
+
+    p_chk = sub.add_parser("check", help="Validate skills, adapters, and optional public-safety boundary")
+    p_chk.add_argument("--root", default=".")
+    p_chk.add_argument("--public-guard", action="store_true")
+    p_chk.add_argument("--self-contained", action="store_true",
+                       help="every file, script, playbook, skill and § section the docs and scripts name must exist "
+                            "in this repository (for a kernel; a domain pack's skills name files in other repos)")
+    p_chk.set_defaults(func=cmd_check)
+
+    p_aud = sub.add_parser("audit", help="Count how often each skill was opened, from this machine's logs")
+    p_aud.add_argument("--days", type=int, default=60)
+    p_aud.add_argument("--config", default=str(DEFAULT_CONFIG))
+    p_aud.add_argument("--claude-dir", default=str(Path.home() / ".claude" / "projects"))
+    p_aud.add_argument("--opencode-db", default=str(Path.home() / ".local" / "share" / "opencode" / "opencode.db"))
+    p_aud.add_argument("--out", default=str(STATE_DIR / "audit"))
+    p_aud.set_defaults(func=cmd_audit)
+
+    p_own = sub.add_parser("own", help="Mark a worktree or scratch directory as in use by this session")
+    p_own.add_argument("path")
+    p_own.add_argument("--purpose", default="")
+    p_own.add_argument("--days", type=float, default=7, help="in use for this many days (default 7)")
+    p_own.add_argument("--session", help="owner id; defaults to the agent session id in the environment")
+    p_own.set_defaults(func=cmd_own)
+
+    p_tidy = sub.add_parser("tidy", help="Report what sessions left behind and what would be cleaned (changes nothing)")
+    p_tidy.add_argument("--config", default=str(DEFAULT_CONFIG))
+    p_tidy.add_argument("--scan", action="append", help="directory whose entries are candidates (repeatable)")
+    p_tidy.add_argument("--repos", action="append", help="glob of repositories whose linked worktrees are candidates")
+    p_tidy.add_argument("--min-age-days", type=float, help="leave anything active more recently alone (default 1)")
+    p_tidy.add_argument("--artifact-days", type=float, help="build output idle this long is reclaimable (default 14)")
+    p_tidy.add_argument("--json", action="store_true")
+    p_tidy.set_defaults(func=cmd_tidy)
+
+    args = ap.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

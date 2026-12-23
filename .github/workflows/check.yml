@@ -1,0 +1,22 @@
+# Every session on the owner's computers and every plugin install follows main, so main must work on both systems.
+name: check
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+env:
+  UV_PYTHON: "3.13"  # the oldest version the scripts say they support
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: pipx install uv
+      - run: uv run --no-project --python 3.13 python -m unittest discover -s tests -v
+      - run: bin/im-stack check --root . --public-guard --self-contained

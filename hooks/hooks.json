@@ -1,0 +1,10 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [{ "type": "command", "command": "cat \"${CLAUDE_PLUGIN_ROOT}/always.md\"; echo; echo 'Source: always.md of the im-stack plugin repository. A correction for everyone is a pull request there; one only for you goes into ~/.claude/CLAUDE.md.'" }]
+      }
+    ]
+  }
+}
