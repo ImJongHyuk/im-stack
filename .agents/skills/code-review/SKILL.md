@@ -31,7 +31,8 @@ follow it where the two differ: a personal copy like this one hides it.
    - **High**: exploitable security defect, data loss, silent corruption, or broken invariant (blocks merge).
    - **Medium**: correctness gap, missing boundary test, or significant maintainability hazard.
    - **Low**: minor clarity or hygiene improvement.
-   Every finding MUST cite exact `file:line`, trigger scenario, and concrete fix.
+   Each finding cites `file:line`, the input or state that triggers it, and a concrete fix. Report one you
+   could not confirm too, marked as unconfirmed with what would settle it, instead of dropping it.
 4. **Verdict & patch binding**:
    - Issue `PASS`, `PASS+NOTES`, or `FAIL`.
    - When reviewing a git branch/PR for merge, write a patch-bound receipt:
