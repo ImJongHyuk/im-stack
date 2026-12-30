@@ -34,7 +34,8 @@ follow it where the two differ: a personal copy like this one hides it.
    Each finding cites `file:line`, the input or state that triggers it, and a concrete fix. Report one you
    could not confirm too, marked as unconfirmed with what would settle it, instead of dropping it.
 4. **Verdict & patch binding**:
-   - Issue `PASS`, `PASS+NOTES`, or `FAIL`.
+   - Issue `PASS`, `PASS+NOTES`, or `FAIL`. Settle an unconfirmed High before a passing verdict; if you
+     cannot, the verdict is `FAIL` and says what would settle it.
    - When reviewing a git branch/PR for merge, write a patch-bound receipt:
      ```bash
      review-receipt.py write --repo . --base <base> --head <head> \

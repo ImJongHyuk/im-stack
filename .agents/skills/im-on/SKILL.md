@@ -27,8 +27,8 @@ follow it where the two differ: a personal copy like this one hides it.
    target branch, and push policy.
 2. State the outcome in one sentence (artifact, owning repo, branch).
 3. Pick **one** playbook below and track its steps in the runtime's plan or task
-   list, if it has one. Fit the wording to the task, but keep every step that
-   names a gate or evidence; one that does not apply stays as `skip: <reason>`.
+   list; without one, account for them in your report. Fit the wording to the
+   task, but keep every step; one that does not apply stays as `skip: <reason>`.
 4. Read only the principle leaves under `principles/` whose trigger fires; cite
    only leaves actually read and the concrete decision each changed.
 
