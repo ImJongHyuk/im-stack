@@ -233,6 +233,14 @@ class SyncTests(unittest.TestCase):
         self.sync("--remove")
         self.assertEqual(list(closed.iterdir()), [])
 
+    def test_a_config_link_that_leads_nowhere_changes_nothing(self):
+        self.configure(f'path = "{self.layer("team", "one")}"')
+        self.sync()
+        self.config.unlink()
+        self.config.symlink_to(self.home / "moved" / "layers.toml")
+        self.assertIn("there is no such file", self.sync(code=1).stderr)
+        self.assertEqual(self.installed(), {"one"})
+
     def test_a_config_that_was_named_but_is_not_there_changes_nothing(self):
         self.configure(f'path = "{self.layer("team", "one")}"')
         self.sync()

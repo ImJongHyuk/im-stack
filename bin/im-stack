@@ -160,7 +160,7 @@ def load_layers(config_path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]
     def stop(why: str) -> None:
         sys.exit(f"im-stack: {config_path}: {why}; nothing was done")
 
-    if not config_path.is_file() and config_path != DEFAULT_CONFIG:
+    if not config_path.is_file() and (config_path != DEFAULT_CONFIG or config_path.is_symlink()):
         stop("there is no such file")
     cfg = load_toml(config_path) if config_path.is_file() else {}
     layers, sync = cfg.get("layer") or [{"name": "im-stack", "path": str(KERNEL_ROOT)}], cfg.get("sync", {})
