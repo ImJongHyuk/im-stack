@@ -26,9 +26,9 @@ follow it where the two differ: a personal copy like this one hides it.
 1. Run `im-stack resolve` (if available) to load the repo's verification gate,
    target branch, and push policy.
 2. State the outcome in one sentence (artifact, owning repo, branch).
-3. Pick **one** playbook below and copy its numbered steps into the active plan
-   tool verbatim. Keep inapplicable steps as `skip: <reason>` rather than
-   silently dropping gates.
+3. Pick **one** playbook below and track its steps in the runtime's plan or task
+   list; without one, account for them in your report. Fit the wording to the
+   task, but keep every step; one that does not apply stays as `skip: <reason>`.
 4. Read only the principle leaves under `principles/` whose trigger fires; cite
    only leaves actually read and the concrete decision each changed.
 
